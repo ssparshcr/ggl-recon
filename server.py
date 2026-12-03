@@ -2497,6 +2497,12 @@ HTML_CONTENT = """<!DOCTYPE html>
         if (usersTabBtn) usersTabBtn.style.display = isAdmin ? 'inline-flex' : 'none';
         const auditTabBtn = document.getElementById('tab-btn-audit-log');
         if (auditTabBtn) auditTabBtn.style.display = isAdmin ? 'inline-flex' : 'none';
+        if (!isAdmin) {
+          const auditTab = document.getElementById('tab-audit-log');
+          if (auditTab) auditTab.style.display = 'none';
+          const auditBody = document.getElementById('audit-log-tbody');
+          if (auditBody) auditBody.innerHTML = '';
+        }
 
         const acctUser = document.getElementById('acct-username');
         const acctName = document.getElementById('acct-name');
@@ -3416,15 +3422,15 @@ HTML_CONTENT = """<!DOCTYPE html>
       let agreed_pms = agreedPmsVal === '' ? null : parseFloat(agreedPmsVal);
       if (agreedPmsVal !== '' && !Number.isFinite(agreed_pms)) agreed_pms = null;
 
-      // If user kept the default billed rate (within 0.02), clear custom so it stays default
+      // If user kept the default billed rate (within 0.006 rounding), clear custom so it stays default
       if (inv) {
         const feRateBilled = (inv.fe_rate_billed !== undefined && inv.fe_rate_billed !== null) ? inv.fe_rate_billed : (inv.total_sqmm > 0 ? (inv.fe / inv.total_sqmm) : 0);
-        if (agreed_fe_rate !== null && Math.abs(agreed_fe_rate - feRateBilled) <= 0.02) {
+        if (agreed_fe_rate !== null && Math.abs(agreed_fe_rate - feRateBilled) <= 0.006) {
           agreed_fe_rate = null;
           agreed_fe = null;
         }
         const pmsRateBilled = (inv.pms_rate_billed !== undefined && inv.pms_rate_billed !== null) ? inv.pms_rate_billed : (inv.total_sqmm > 0 ? (inv.pms / inv.total_sqmm) : 0);
-        if (agreed_pms_rate !== null && Math.abs(agreed_pms_rate - pmsRateBilled) <= 0.02) {
+        if (agreed_pms_rate !== null && Math.abs(agreed_pms_rate - pmsRateBilled) <= 0.006) {
           agreed_pms_rate = null;
           agreed_pms = null;
         }
@@ -3854,6 +3860,91 @@ HTML_CONTENT = """<!DOCTYPE html>
 </body>
 </html>
 """
+
+def _snapshot_invoice_rates(inv: dict) -> dict:
+    return {
+        'invoice_no': inv.get('invoice_no'),
+        'rates': {str(it['sr']): it.get('agreed_rate') for it in inv.get('items', [])},
+        'agreed_fe_rate': inv.get('agreed_fe_rate'),
+        'agreed_fe': inv.get('agreed_fe'),
+        'fe_diff_gst': inv.get('fe_diff_gst', 0.0),
+        'agreed_pms_rate': inv.get('agreed_pms_rate'),
+        'agreed_pms': inv.get('agreed_pms'),
+        'pms_diff_gst': inv.get('pms_diff_gst', 0.0),
+        'actual_total': inv.get('actual_total'),
+        'diff_overbilled': inv.get('diff_overbilled'),
+    }
+
+
+def _build_invoice_rate_changes(prev_snap: dict, new_inv: dict) -> list:
+    changes = []
+    for it in new_inv.get('items', []):
+        sr_str = str(it['sr'])
+        old_r = prev_snap.get('rates', {}).get(sr_str)
+        new_r = it.get('agreed_rate')
+        if old_r != new_r:
+            changes.append({
+                'field': f'item_{sr_str}',
+                'label': f"Sr#{sr_str} {it.get('desc', '')} ({it.get('mm')}mm)",
+                'old_value': f"₹{old_r}" if old_r is not None else 'Not Set',
+                'new_value': f"₹{new_r}" if new_r is not None else 'Not Set',
+            })
+
+    old_fe_rate = prev_snap.get('agreed_fe_rate')
+    new_fe_rate = new_inv.get('agreed_fe_rate')
+    old_fe_amt = prev_snap.get('agreed_fe')
+    new_fe_amt = new_inv.get('agreed_fe')
+    if old_fe_rate != new_fe_rate or old_fe_amt != new_fe_amt:
+        old_fe_lbl = f"₹{old_fe_rate}/sqmm (₹{old_fe_amt:,.2f})" if old_fe_rate is not None and old_fe_amt is not None else 'Default (Billed)'
+        new_fe_lbl = f"₹{new_fe_rate}/sqmm (₹{new_fe_amt:,.2f})" if new_fe_rate is not None and new_fe_amt is not None else 'Default (Billed)'
+        if old_fe_lbl != new_fe_lbl:
+            changes.append({'field': 'agreed_fe', 'label': 'F&E Surcharge Rate', 'old_value': old_fe_lbl, 'new_value': new_fe_lbl})
+    if prev_snap.get('fe_diff_gst', 0.0) != new_inv.get('fe_diff_gst', 0.0):
+        changes.append({
+            'field': 'fe_diff_gst',
+            'label': 'F&E Overcharge Claim (inc. GST)',
+            'old_value': f"₹{prev_snap.get('fe_diff_gst', 0.0):,.2f}",
+            'new_value': f"₹{new_inv.get('fe_diff_gst', 0.0):,.2f}",
+        })
+
+    old_pms_rate = prev_snap.get('agreed_pms_rate')
+    new_pms_rate = new_inv.get('agreed_pms_rate')
+    old_pms_amt = prev_snap.get('agreed_pms')
+    new_pms_amt = new_inv.get('agreed_pms')
+    if old_pms_rate != new_pms_rate or old_pms_amt != new_pms_amt:
+        old_pms_lbl = f"₹{old_pms_rate}/sqmm (₹{old_pms_amt:,.2f})" if old_pms_rate is not None and old_pms_amt is not None else 'Default (Billed)'
+        new_pms_lbl = f"₹{new_pms_rate}/sqmm (₹{new_pms_amt:,.2f})" if new_pms_rate is not None and new_pms_amt is not None else 'Default (Billed)'
+        if old_pms_lbl != new_pms_lbl:
+            changes.append({'field': 'agreed_pms', 'label': 'PMS Metal Surcharge Rate', 'old_value': old_pms_lbl, 'new_value': new_pms_lbl})
+    if prev_snap.get('pms_diff_gst', 0.0) != new_inv.get('pms_diff_gst', 0.0):
+        changes.append({
+            'field': 'pms_diff_gst',
+            'label': 'PMS Metal Overcharge Claim (inc. GST)',
+            'old_value': f"₹{prev_snap.get('pms_diff_gst', 0.0):,.2f}",
+            'new_value': f"₹{new_inv.get('pms_diff_gst', 0.0):,.2f}",
+        })
+
+    old_act = prev_snap.get('actual_total')
+    new_act = new_inv.get('actual_total')
+    if old_act != new_act:
+        changes.append({
+            'field': 'actual_total',
+            'label': 'Expected Invoice Cost',
+            'old_value': f"₹{old_act:,.2f}" if old_act is not None else '-',
+            'new_value': f"₹{new_act:,.2f}" if new_act is not None else '-',
+        })
+
+    old_ov = prev_snap.get('diff_overbilled')
+    new_ov = new_inv.get('diff_overbilled')
+    if old_ov != new_ov:
+        changes.append({
+            'field': 'diff_overbilled',
+            'label': 'Glass RD Overbilled',
+            'old_value': f"₹{old_ov:,.2f}" if old_ov is not None else '-',
+            'new_value': f"₹{new_ov:,.2f}" if new_ov is not None else '-',
+        })
+    return changes
+
 
 def _record_and_sync(user, action, category, target, summary, changes=None, snapshot=None, sync_paths=None, client_ip='unknown'):
     """Write persistent admin audit log entry and atomically sync changed files to private GitHub backup."""
@@ -4359,15 +4450,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 return
 
             cur_inv = engine.invoices[inv_no]
-            cur_snapshot = {
-                'invoice_no': inv_no,
-                'rates': {str(it['sr']): it.get('agreed_rate') for it in cur_inv.get('items', [])},
-                'agreed_fe_rate': cur_inv.get('agreed_fe_rate'),
-                'agreed_fe': cur_inv.get('agreed_fe'),
-                'agreed_pms_rate': cur_inv.get('agreed_pms_rate'),
-                'agreed_pms': cur_inv.get('agreed_pms'),
-            }
-            old_ov = cur_inv.get('diff_overbilled')
+            cur_snapshot = _snapshot_invoice_rates(cur_inv)
 
             engine.set_agreed_rates_and_surcharges(
                 inv_no,
@@ -4379,27 +4462,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             )
             generate_reconciliation_workbook(engine, EXCEL_PATH)
             new_inv = engine.invoices[inv_no]
-            new_ov = new_inv.get('diff_overbilled')
-
-            changes = []
-            for it in new_inv.get('items', []):
-                sr_str = str(it['sr'])
-                prev_r = cur_snapshot['rates'].get(sr_str)
-                restored_r = it.get('agreed_rate')
-                if prev_r != restored_r:
-                    changes.append({
-                        'field': f'item_{sr_str}',
-                        'label': f"Sr#{sr_str} {it.get('desc', '')} ({it.get('mm')}mm)",
-                        'old_value': f"₹{prev_r}" if prev_r is not None else 'Not Set',
-                        'new_value': f"₹{restored_r}" if restored_r is not None else 'Not Set',
-                    })
-            if old_ov != new_ov:
-                changes.append({
-                    'field': 'diff_overbilled',
-                    'label': 'Glass RD Overbilled',
-                    'old_value': f"₹{old_ov:,.2f}" if old_ov is not None else '-',
-                    'new_value': f"₹{new_ov:,.2f}" if new_ov is not None else '-',
-                })
+            changes = _build_invoice_rate_changes(cur_snapshot, new_inv)
 
             _, synced, sync_info = _record_and_sync(
                 user, 'RATE_RESTORE', 'rates',
@@ -4436,15 +4499,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 return
 
             prev_inv = engine.invoices[inv_no]
-            old_snapshot = {
-                'invoice_no': inv_no,
-                'rates': {str(it['sr']): it.get('agreed_rate') for it in prev_inv.get('items', [])},
-                'agreed_fe_rate': prev_inv.get('agreed_fe_rate'),
-                'agreed_fe': prev_inv.get('agreed_fe'),
-                'agreed_pms_rate': prev_inv.get('agreed_pms_rate'),
-                'agreed_pms': prev_inv.get('agreed_pms'),
-            }
-            old_ov = prev_inv.get('diff_overbilled')
+            old_snapshot = _snapshot_invoice_rates(prev_inv)
 
             rates = req.get('rates', {})
             agreed_fe_rate = req.get('agreed_fe_rate')
@@ -4463,37 +4518,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 )
                 generate_reconciliation_workbook(engine, EXCEL_PATH)
                 new_inv = engine.invoices[inv_no]
-                new_ov = new_inv.get('diff_overbilled')
-
-                changes = []
-                for it in new_inv.get('items', []):
-                    sr_str = str(it['sr'])
-                    old_r = old_snapshot['rates'].get(sr_str)
-                    new_r = it.get('agreed_rate')
-                    if old_r != new_r:
-                        changes.append({
-                            'field': f'item_{sr_str}',
-                            'label': f"Sr#{sr_str} {it.get('desc', '')} ({it.get('mm')}mm)",
-                            'old_value': f"₹{old_r}" if old_r is not None else 'Not Set',
-                            'new_value': f"₹{new_r}" if new_r is not None else 'Not Set',
-                        })
-                if old_snapshot['agreed_fe_rate'] != new_inv.get('agreed_fe_rate') or old_snapshot['agreed_fe'] != new_inv.get('agreed_fe'):
-                    old_fe_lbl = f"₹{old_snapshot['agreed_fe_rate']}/sqmm" if old_snapshot['agreed_fe_rate'] is not None else 'Default (Billed)'
-                    new_fe_lbl = f"₹{new_inv.get('agreed_fe_rate')}/sqmm" if new_inv.get('agreed_fe_rate') is not None else 'Default (Billed)'
-                    if old_fe_lbl != new_fe_lbl:
-                        changes.append({'field': 'agreed_fe', 'label': 'F&E Surcharge', 'old_value': old_fe_lbl, 'new_value': new_fe_lbl})
-                if old_snapshot['agreed_pms_rate'] != new_inv.get('agreed_pms_rate') or old_snapshot['agreed_pms'] != new_inv.get('agreed_pms'):
-                    old_pms_lbl = f"₹{old_snapshot['agreed_pms_rate']}/sqmm" if old_snapshot['agreed_pms_rate'] is not None else 'Default (Billed)'
-                    new_pms_lbl = f"₹{new_inv.get('agreed_pms_rate')}/sqmm" if new_inv.get('agreed_pms_rate') is not None else 'Default (Billed)'
-                    if old_pms_lbl != new_pms_lbl:
-                        changes.append({'field': 'agreed_pms', 'label': 'PMS Surcharge', 'old_value': old_pms_lbl, 'new_value': new_pms_lbl})
-                if old_ov != new_ov:
-                    changes.append({
-                        'field': 'diff_overbilled',
-                        'label': 'Glass RD Overbilled',
-                        'old_value': f"₹{old_ov:,.2f}" if old_ov is not None else '-',
-                        'new_value': f"₹{new_ov:,.2f}" if new_ov is not None else '-',
-                    })
+                changes = _build_invoice_rate_changes(old_snapshot, new_inv)
 
                 m_key = new_inv.get('month_key') or new_inv.get('invoice_date', '')[:7]
                 summary_txt = (
@@ -4589,9 +4614,17 @@ class RequestHandler(BaseHTTPRequestHandler):
                         engine.add_invoice(inv)
                         generate_reconciliation_workbook(engine, EXCEL_PATH)
                         shutil.copyfile(dest_path, os.path.join(PDF_STORE_DIR, f"{inv_no}.pdf"))
+                        up_date = datetime.now().strftime('%Y-%m-%d')
+                        inv_changes = [
+                            {'field': 'invoice_no', 'label': 'Invoice Number', 'old_value': '-', 'new_value': f"#{inv_no}"},
+                            {'field': 'invoice_date', 'label': 'Invoice Date', 'old_value': '-', 'new_value': inv.get('invoice_date', '-')},
+                            {'field': 'uploaded_on', 'label': 'Uploaded On', 'old_value': '-', 'new_value': up_date},
+                            {'field': 'total_amount', 'label': 'Total Billed Amount', 'old_value': '-', 'new_value': f"₹{inv.get('total_amount', 0):,.2f} ({inv.get('total_sqmm', 0):,.2f} sqmm)"},
+                        ]
                         _, synced, sync_info = _record_and_sync(
-                            user, 'UPLOAD_BILL', 'uploads', f"Invoice #{inv_no}",
-                            f"Uploaded invoice PDF #{inv_no} dated {inv.get('invoice_date')} (₹{inv.get('total_amount', 0):,.2f}).",
+                            user, 'UPLOAD_BILL', 'uploads', f"Invoice #{inv_no} ({inv.get('month_key', '')})",
+                            f"Uploaded Invoice #{inv_no} (Invoice Date: {inv.get('invoice_date')}, Uploaded On: {up_date}, Amount: ₹{inv.get('total_amount', 0):,.2f}).",
+                            changes=inv_changes,
                             sync_paths=['recon_state.json', f"pdf_store/{inv_no}.pdf"],
                             client_ip=self._get_client_ip(),
                         )
@@ -4622,9 +4655,18 @@ class RequestHandler(BaseHTTPRequestHandler):
                         engine.add_credit_note(cn)
                         generate_reconciliation_workbook(engine, EXCEL_PATH)
                         shutil.copyfile(dest_path, os.path.join(PDF_STORE_DIR, f"{cn_no}.pdf"))
+                        up_date = datetime.now().strftime('%Y-%m-%d')
+                        cn_changes = [
+                            {'field': 'cn_no', 'label': 'Credit Note Number', 'old_value': '-', 'new_value': f"#{cn_no}"},
+                            {'field': 'cn_date', 'label': 'CN Date', 'old_value': '-', 'new_value': cn.get('cn_date', '-')},
+                            {'field': 'uploaded_on', 'label': 'Uploaded On', 'old_value': '-', 'new_value': up_date},
+                            {'field': 'cn_type', 'label': 'Type / Ref Invoice', 'old_value': '-', 'new_value': f"{cn.get('cn_type', '-')} / {cn.get('ref_invoice') or cn.get('target_month') or '-'}"},
+                            {'field': 'total_amount', 'label': 'Credit Amount', 'old_value': '-', 'new_value': f"₹{cn.get('total_amount', 0):,.2f}"},
+                        ]
                         _, synced, sync_info = _record_and_sync(
-                            user, 'UPLOAD_CN', 'uploads', f"CN #{cn_no}",
-                            f"Uploaded credit note #{cn_no} ({cn.get('cn_type')}) dated {cn.get('cn_date')} (₹{cn.get('total_amount', 0):,.2f}).",
+                            user, 'UPLOAD_CN', 'uploads', f"CN #{cn_no} ({cn.get('cn_type', '')})",
+                            f"Uploaded Credit Note #{cn_no} (CN Date: {cn.get('cn_date')}, Uploaded On: {up_date}, Amount: ₹{cn.get('total_amount', 0):,.2f}).",
+                            changes=cn_changes,
                             sync_paths=['recon_state.json', f"pdf_store/{cn_no}.pdf"],
                             client_ip=self._get_client_ip(),
                         )
@@ -4662,7 +4704,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                             'error': f"Older Statement Detected: The uploaded statement only has {len(new_entries)} transactions, while your active ledger already has {len(existing_entries)} transactions up to {last_dt}. Upload declined to prevent rolling back newer records."
                         }
                     else:
-                        diff_count = max(0, len(new_entries) - len(existing_entries))
+                        prev_cnt = len(existing_entries)
+                        prev_cb = engine.ledger.get('closing_balance', 0.0) if engine.ledger else 0.0
+                        diff_count = max(0, len(new_entries) - prev_cnt)
                         engine.set_ledger(ledger_data)
                         generate_reconciliation_workbook(engine, EXCEL_PATH)
                         shutil.copyfile(dest_path, os.path.join(PDF_STORE_DIR, "GGL_LEDGER_26_27.pdf"))
@@ -4671,10 +4715,18 @@ class RequestHandler(BaseHTTPRequestHandler):
                         
                         cb = ledger_data.get('closing_balance', 0.0)
                         cb_str = f"-₹{abs(cb):,.2f} Cr" if cb < 0 else f"₹{cb:,.2f} Dr"
+                        prev_cb_str = f"-₹{abs(prev_cb):,.2f} Cr" if prev_cb < 0 else f"₹{prev_cb:,.2f} Dr"
+                        up_date = datetime.now().strftime('%Y-%m-%d')
                         msg = f"GGL Statement updated successfully! {diff_count} new transaction(s) incorporated. Updated closing balance: {cb_str}" if diff_count > 0 else f"GGL Statement of Account updated successfully with {len(new_entries)} transactions."
+                        led_changes = [
+                            {'field': 'uploaded_on', 'label': 'Uploaded On', 'old_value': '-', 'new_value': up_date},
+                            {'field': 'tx_count', 'label': 'Ledger Transactions', 'old_value': str(prev_cnt), 'new_value': str(len(new_entries))},
+                            {'field': 'closing_balance', 'label': 'Closing Balance', 'old_value': prev_cb_str, 'new_value': cb_str},
+                        ]
                         _, synced, sync_info = _record_and_sync(
-                            user, 'UPLOAD_LEDGER', 'uploads', 'GGL Official Statement',
+                            user, 'UPLOAD_LEDGER', 'uploads', 'GGL Official Statement (FY 26-27)',
                             msg,
+                            changes=led_changes,
                             sync_paths=['recon_state.json', 'pdf_store/GGL_LEDGER_26_27.pdf', f"pdf_store/{history_name}"],
                             client_ip=self._get_client_ip(),
                         )

@@ -326,7 +326,7 @@ class ReconEngine:
 
         # F&E Surcharge: default to billed rate unless explicitly customized for this invoice
         fe_rate_billed = inv['fe_rate_billed']
-        if agreed_fe is not None and agreed_fe_rate is not None and abs(agreed_fe_rate - fe_rate_billed) > 0.01:
+        if agreed_fe is not None and agreed_fe_rate is not None and abs(agreed_fe_rate - fe_rate_billed) > 0.006:
             inv['fe_is_custom'] = True
             fe_diff_base = round(fe_billed - agreed_fe, 2)
             fe_diff_gst = round(fe_diff_base * 1.18, 2)
@@ -351,7 +351,7 @@ class ReconEngine:
 
         # PMS Surcharge: default to billed rate unless explicitly customized for this invoice
         pms_rate_billed = inv['pms_rate_billed']
-        if pms_billed > 0 and agreed_pms is not None and agreed_pms_rate is not None and abs(agreed_pms_rate - pms_rate_billed) > 0.01:
+        if pms_billed > 0 and agreed_pms is not None and agreed_pms_rate is not None and abs(agreed_pms_rate - pms_rate_billed) > 0.006:
             inv['pms_is_custom'] = True
             pms_diff_base = round(pms_billed - agreed_pms, 2)
             pms_diff_gst = round(pms_diff_base * 1.18, 2)
