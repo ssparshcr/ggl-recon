@@ -23,6 +23,8 @@ from engine import ReconEngine
 from excel_generator import generate_reconciliation_workbook
 from pdf_report_generator import generate_monthly_claim_pdf
 from auth import AuthManager, ROLES
+from audit_log import AuditLogger
+from cloud_sync import CloudDataSync
 
 PORT = int(os.environ.get('PORT', 8085))
 DATA_DIR = os.environ.get('DATA_DIR', os.path.join(BASE_DIR, 'data'))
@@ -34,8 +36,15 @@ os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(PDF_STORE_DIR, exist_ok=True)
 os.makedirs(os.path.dirname(EXCEL_PATH), exist_ok=True)
+
+cloud_sync = CloudDataSync()
+if cloud_sync.is_enabled():
+    ok_pull, pull_msg = cloud_sync.pull_on_startup(DATA_DIR)
+    print(f"[CloudSync startup] ok={ok_pull}: {pull_msg}")
+
 engine = ReconEngine(data_file=os.path.join(DATA_DIR, 'recon_state.json'))
 auth_manager = AuthManager(DATA_DIR)
+audit_logger = AuditLogger(DATA_DIR)
 
 MAX_JSON_BYTES = 1 * 1024 * 1024      # 1 MB max JSON payload
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024   # 25 MB max PDF upload
@@ -1652,6 +1661,9 @@ HTML_CONTENT = """<!DOCTYPE html>
         <button id="btn-manage-users" class="btn" style="display:none; background:var(--surface); color:var(--text); border:1px solid var(--border);" onclick="switchTab('users')" title="Manage Users & Roles (RBAC)">
           <span>👥</span> Users & Roles
         </button>
+        <button id="btn-audit-log" class="btn" style="display:none; background:var(--surface); color:var(--text); border:1px solid var(--border);" onclick="switchTab('audit-log')" title="Admin Change Audit Log">
+          <span>📜</span> Audit Log
+        </button>
         <button class="btn" style="background:var(--surface); color:var(--text); border:1px solid var(--border);" onclick="switchTab('account')" title="Password & Account Security">
           <span>🔑</span> Password
         </button>
@@ -1807,6 +1819,7 @@ HTML_CONTENT = """<!DOCTYPE html>
       <button class="tab-btn" onclick="switchTab('tonnage', this)">🏅 Quarterly ARD Incentives (FY 26–27)</button>
       <button class="tab-btn" onclick="switchTab('ggl-ledger', this)">📑 GGL Official Statement (FY 2026–27)</button>
       <button class="tab-btn" id="tab-btn-users" style="display:none;" onclick="switchTab('users', this)">👥 Users &amp; RBAC</button>
+      <button class="tab-btn" id="tab-btn-audit-log" style="display:none;" onclick="switchTab('audit-log', this)">📜 Change Audit Log</button>
       <button class="tab-btn" id="tab-btn-account" onclick="switchTab('account', this)">🔑 Password &amp; Security</button>
     </div>
 
@@ -2160,6 +2173,50 @@ HTML_CONTENT = """<!DOCTYPE html>
       </div>
     </div>
 
+    <!-- Tab 8: Admin-Only Persistent Change Audit Log -->
+    <div id="tab-audit-log" class="section-card" style="display:none;">
+      <div class="section-header">
+        <div>
+          <div class="section-title">📜 Admin Change Audit Trail &amp; Backtrack History</div>
+          <div style="font-size:11.5px; color:var(--text-muted); margin-top:4px;">Every saved rate edit, PDF upload, user update, and password change is logged automatically with before/after values and cloud sync status.</div>
+        </div>
+        <div class="section-actions">
+          <span id="audit-cloud-pill" class="badge badge-info">☁️ Checking Sync...</span>
+          <button class="btn btn-primary-sm" onclick="exportAuditCsv()">📥 Export CSV</button>
+          <button class="btn btn-primary-sm" onclick="loadAuditLogTable()">🔄 Refresh Log</button>
+        </div>
+      </div>
+      <div style="padding:18px 20px 0 20px;">
+        <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:14px;">
+          <select id="auditCategoryFilter" class="rate-input" style="width:190px; text-align:left; padding:8px 10px;" onchange="loadAuditLogTable()">
+            <option value="all">All Change Categories</option>
+            <option value="rates">Rate &amp; Surcharge Edits</option>
+            <option value="uploads">PDF Uploads (Bills / CN / Ledger)</option>
+            <option value="security">Users &amp; Password Changes</option>
+          </select>
+          <input type="text" id="auditSearchInput" class="rate-input" style="flex:1; min-width:220px; text-align:left; padding:8px 12px;" placeholder="Search invoice #, month (e.g. 2026-09), user, rate, or date..." oninput="debounceAuditSearch()">
+        </div>
+      </div>
+      <div class="table-container" style="padding:0 20px 20px 20px;">
+        <table style="min-width:960px;">
+          <thead>
+            <tr>
+              <th style="width:155px;">Timestamp (IST)</th>
+              <th style="width:140px;">Changed By</th>
+              <th class="center" style="width:120px;">Action</th>
+              <th style="width:180px;">Target</th>
+              <th>Exact Changes (Before → After)</th>
+              <th class="center" style="width:125px;">Backup</th>
+              <th class="center" style="width:125px;">Backtrack</th>
+            </tr>
+          </thead>
+          <tbody id="audit-log-tbody">
+            <tr><td colspan="7" class="center">Loading audit trail...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
   </div>
 
   <!-- Rate Modal -->
@@ -2167,7 +2224,7 @@ HTML_CONTENT = """<!DOCTYPE html>
     <div class="modal">
       <div class="modal-header">
         <h3 id="modalTitle">Enter Discussed Phone Rates</h3>
-        <button class="close-btn" onclick="closeModal()">&times;</button>
+        <button class="close-btn" onclick="closeModal()" title="Back / Close">&times;</button>
       </div>
       <div class="modal-body">
         <div id="modalInvSummary" style="margin-bottom: 16px; padding: 16px; background: var(--surface); border: 1px solid var(--border-subtle); border-radius: 12px; font-size: 13px;"></div>
@@ -2258,9 +2315,10 @@ HTML_CONTENT = """<!DOCTYPE html>
           </table>
         </div>
       </div>
+      <div id="modalSaveStatus" style="display:none; margin:0 24px 12px 24px; padding:10px 14px; border-radius:10px; font-size:12.5px; font-weight:700;"></div>
       <div class="modal-footer">
-        <button class="btn" style="background:var(--surface); color:var(--text);" onclick="closeModal()">Cancel</button>
-        <button class="btn btn-download" onclick="saveAgreedRates()">💾 Save Rates & Update Ledger</button>
+        <button type="button" id="cancelRatesBtn" class="btn" style="background:var(--surface); color:var(--text);" onclick="closeModal()">← Back / Cancel</button>
+        <button type="button" id="saveRatesBtn" class="btn btn-download" onclick="saveAgreedRates()">💾 Save Rates & Update Ledger</button>
       </div>
     </div>
   </div>
@@ -2340,14 +2398,31 @@ HTML_CONTENT = """<!DOCTYPE html>
       if (el) el.style.display = 'none';
     }
 
+    function showToast(ok, msg) {
+      let el = document.getElementById('ggl-toast-banner');
+      if (!el) {
+        el = document.createElement('div');
+        el.id = 'ggl-toast-banner';
+        el.style.cssText = 'position:fixed; bottom:22px; right:22px; padding:13px 18px; border-radius:12px; font-size:13px; font-weight:700; z-index:9999; box-shadow:0 12px 28px rgba(0,0,0,0.45); display:flex; align-items:center; gap:10px; max-width:440px;';
+        document.body.appendChild(el);
+      }
+      el.style.background = ok ? '#065F46' : '#991B1B';
+      el.style.color = '#FFFFFF';
+      el.style.border = ok ? '1px solid #34D399' : '1px solid #F87171';
+      el.innerHTML = `<span>${escHtml(msg)}</span><button type="button" onclick="this.parentElement.style.display='none'" style="background:transparent;border:none;color:white;font-size:16px;cursor:pointer;margin-left:auto;">&times;</button>`;
+      el.style.display = 'flex';
+      if (window._gglToastTimer) clearTimeout(window._gglToastTimer);
+      window._gglToastTimer = setTimeout(() => { el.style.display = 'none'; }, ok ? 5500 : 8000);
+    }
+
     let isFetchingState = false;
-    async function loadState(retryCount = 0) {
-      if (isFetchingState) return;
+    async function loadState(retryCount = 0, force = false) {
+      if (isFetchingState && !force) return;
       isFetchingState = true;
       try {
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 8000);
-        const res = await fetch('/api/state', { signal: controller.signal });
+        const timeoutId = setTimeout(() => controller.abort(), 12000);
+        const res = await fetch('/api/state', { signal: controller.signal, cache: 'no-store' });
         clearTimeout(timeoutId);
         if (res.status === 401) {
           window.location.href = '/login';
@@ -2362,7 +2437,7 @@ HTML_CONTENT = """<!DOCTYPE html>
         if (retryCount < 2) {
           setTimeout(() => {
             isFetchingState = false;
-            loadState(retryCount + 1);
+            loadState(retryCount + 1, force);
           }, 1500);
           return;
         }
@@ -2416,8 +2491,12 @@ HTML_CONTENT = """<!DOCTYPE html>
         if (iconEl) iconEl.textContent = user.role === 'admin' ? '🛡️' : (user.role === 'editor' ? '✏️' : '👁️');
         const manageBtn = document.getElementById('btn-manage-users');
         if (manageBtn) manageBtn.style.display = isAdmin ? 'inline-flex' : 'none';
+        const auditBtn = document.getElementById('btn-audit-log');
+        if (auditBtn) auditBtn.style.display = isAdmin ? 'inline-flex' : 'none';
         const usersTabBtn = document.getElementById('tab-btn-users');
         if (usersTabBtn) usersTabBtn.style.display = isAdmin ? 'inline-flex' : 'none';
+        const auditTabBtn = document.getElementById('tab-btn-audit-log');
+        if (auditTabBtn) auditTabBtn.style.display = isAdmin ? 'inline-flex' : 'none';
 
         const acctUser = document.getElementById('acct-username');
         const acctName = document.getElementById('acct-name');
@@ -2949,13 +3028,13 @@ HTML_CONTENT = """<!DOCTYPE html>
     }
 
     function switchTab(tab, btn) {
-      if (tab === 'users' && !isAdminUser()) {
-        alert('Only Administrators can manage users and roles.');
+      if ((tab === 'users' || tab === 'audit-log') && !isAdminUser()) {
+        alert('Only Administrators can access Users & Audit Log.');
         return;
       }
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-      const tabBtnIds = {
-        'monthly': 0, 'invoices': 1, 'cd': 2, 'tonnage': 3, 'ggl-ledger': 4, 'users': 5, 'account': 6
+      const tabBtnMap = {
+        'monthly': 0, 'invoices': 1, 'cd': 2, 'tonnage': 3, 'ggl-ledger': 4, 'users': 5, 'audit-log': 6, 'account': 7
       };
       let target = btn;
       if (!target && typeof event !== 'undefined' && event && event.target) {
@@ -2966,8 +3045,8 @@ HTML_CONTENT = """<!DOCTYPE html>
         target.classList.add('active');
       } else {
         const allBtns = document.querySelectorAll('#main-tabs-nav .tab-btn');
-        if (tabBtnIds[tab] !== undefined && allBtns[tabBtnIds[tab]]) {
-          allBtns[tabBtnIds[tab]].classList.add('active');
+        if (tabBtnMap[tab] !== undefined && allBtns[tabBtnMap[tab]]) {
+          allBtns[tabBtnMap[tab]].classList.add('active');
         }
       }
       const tabMapEls = {
@@ -2977,6 +3056,7 @@ HTML_CONTENT = """<!DOCTYPE html>
         'tonnage': document.getElementById('tab-tonnage'),
         'ggl-ledger': document.getElementById('tab-ggl-ledger'),
         'users': document.getElementById('tab-users'),
+        'audit-log': document.getElementById('tab-audit-log'),
         'account': document.getElementById('tab-account')
       };
       
@@ -2991,6 +3071,8 @@ HTML_CONTENT = """<!DOCTYPE html>
         const uMsg = document.getElementById('users-msg');
         if (uMsg) { uMsg.style.display = 'none'; uMsg.textContent = ''; }
         loadUsersTable();
+      } else if (tab === 'audit-log') {
+        loadAuditLogTable();
       } else if (tab === 'account') {
         const pMsg = document.getElementById('pwd-msg');
         if (pMsg) { pMsg.style.display = 'none'; pMsg.textContent = ''; }
@@ -3017,16 +3099,17 @@ HTML_CONTENT = """<!DOCTYPE html>
         if (res.status === 401) { window.location.href = '/login'; return; }
         const result = await res.json();
         if (result.success) {
+          const syncSuffix = result.cloud_synced ? ' & Backed Up to Cloud ☁️' : '';
           if (endpoint === '/api/upload-bill') {
-            await loadState();
+            await loadState(0, true);
             openRateModal(result.invoice.invoice_no);
-            alert(`✅ Invoice #${result.invoice.invoice_no} uploaded & archived to PDF store successfully!`);
+            showToast(true, `✅ Invoice #${result.invoice.invoice_no} uploaded & archived${syncSuffix}`);
           } else if (endpoint === '/api/upload-ledger') {
-            alert('✅ ' + (result.message || 'GGL Statement of Account uploaded & cross-audited successfully!'));
-            await loadState();
+            await loadState(0, true);
+            showToast(true, `✅ ${result.message || 'GGL Statement uploaded'}${syncSuffix}`);
           } else {
-            alert(`✅ Credit Note #${result.credit_note.cn_no} uploaded & reconciled successfully!`);
-            await loadState();
+            await loadState(0, true);
+            showToast(true, `✅ Credit Note #${result.credit_note.cn_no} uploaded & reconciled${syncSuffix}`);
           }
         } else {
           if (result.is_duplicate) {
@@ -3239,6 +3322,7 @@ HTML_CONTENT = """<!DOCTYPE html>
 
       let tbody = '';
       inv.items.forEach(it => {
+        const rateVal = (it.agreed_rate !== null && it.agreed_rate !== undefined) ? it.agreed_rate : '';
         tbody += `<tr>
           <td class="center">#${it.sr}</td>
           <td><strong>${it.desc}</strong></td>
@@ -3248,23 +3332,45 @@ HTML_CONTENT = """<!DOCTYPE html>
           <td class="num bold">${fmtQty(it.sqmm)}</td>
           <td class="num" style="color:var(--text-muted)">${fmt(it.b_rate)}</td>
           <td class="center">
-            <input type="number" step="0.5" class="rate-input" data-sr="${it.sr}" value="${it.agreed_rate || ''}" placeholder="e.g. 95">
+            <input type="number" step="0.5" class="rate-input" data-sr="${it.sr}" value="${rateVal}" placeholder="e.g. 95">
           </td>
         </tr>`;
       });
       document.getElementById('modalItemsTbody').innerHTML = tbody;
+      const saveStatusEl = document.getElementById('modalSaveStatus');
+      if (saveStatusEl) { saveStatusEl.style.display = 'none'; saveStatusEl.textContent = ''; }
+      const saveBtn = document.getElementById('saveRatesBtn');
+      if (saveBtn) { saveBtn.disabled = false; saveBtn.innerHTML = '💾 Save Rates & Update Ledger'; }
       document.getElementById('rateModal').style.display = 'flex';
       
-      // Auto-focus first input
+      // Auto-focus first input and support Enter-to-save
       setTimeout(() => {
+        document.querySelectorAll('#rateModal input.rate-input').forEach(inp => {
+          inp.onkeydown = (ev) => {
+            if (ev.key === 'Enter') {
+              ev.preventDefault();
+              saveAgreedRates();
+            }
+          };
+        });
         const first = document.querySelector('#modalItemsTbody input.rate-input');
         if (first) first.focus();
-      }, 100);
+      }, 60);
     }
 
     function closeModal() {
       document.getElementById('rateModal').style.display = 'none';
       currentInvoiceNo = null;
+    }
+
+    function showModalStatus(ok, txt) {
+      const el = document.getElementById('modalSaveStatus');
+      if (!el) return;
+      el.style.display = 'block';
+      el.style.background = ok ? 'rgba(16,185,129,0.16)' : 'rgba(239,68,68,0.16)';
+      el.style.color = ok ? 'var(--success)' : 'var(--danger)';
+      el.style.border = ok ? '1px solid rgba(52,211,153,0.4)' : '1px solid rgba(248,113,113,0.4)';
+      el.textContent = txt;
     }
 
     async function saveAgreedRates() {
@@ -3273,26 +3379,42 @@ HTML_CONTENT = """<!DOCTYPE html>
         return;
       }
       if (!currentInvoiceNo) return;
+      const saveBtn = document.getElementById('saveRatesBtn');
+      if (saveBtn && saveBtn.disabled) return;
+
       const inv = appState.invoices[currentInvoiceNo];
       const inputs = document.querySelectorAll('#modalItemsTbody input.rate-input');
       const rates = {};
-      inputs.forEach(inp => {
+      for (const inp of inputs) {
         const sr = inp.dataset.sr;
-        const val = parseFloat(inp.value);
-        rates[sr] = isNaN(val) ? null : val;
-      });
+        const raw = inp.value.trim();
+        if (raw === '') {
+          rates[sr] = null;
+        } else {
+          const val = parseFloat(raw);
+          if (!Number.isFinite(val) || val < 0) {
+            showModalStatus(false, `⚠️ Invalid rate for item #${sr}. Please enter a valid positive number.`);
+            return;
+          }
+          rates[sr] = val;
+        }
+      }
 
       const agreedFeRateVal = document.getElementById('modalAgreedFeRate').value.trim();
       let agreed_fe_rate = agreedFeRateVal === '' ? null : parseFloat(agreedFeRateVal);
+      if (agreedFeRateVal !== '' && !Number.isFinite(agreed_fe_rate)) agreed_fe_rate = null;
 
       const agreedFeVal = document.getElementById('modalAgreedFe').value.trim();
       let agreed_fe = agreedFeVal === '' ? null : parseFloat(agreedFeVal);
+      if (agreedFeVal !== '' && !Number.isFinite(agreed_fe)) agreed_fe = null;
 
       const agreedPmsRateVal = document.getElementById('modalAgreedPmsRate').value.trim();
       let agreed_pms_rate = agreedPmsRateVal === '' ? null : parseFloat(agreedPmsRateVal);
+      if (agreedPmsRateVal !== '' && !Number.isFinite(agreed_pms_rate)) agreed_pms_rate = null;
 
       const agreedPmsVal = document.getElementById('modalAgreedPms').value.trim();
       let agreed_pms = agreedPmsVal === '' ? null : parseFloat(agreedPmsVal);
+      if (agreedPmsVal !== '' && !Number.isFinite(agreed_pms)) agreed_pms = null;
 
       // If user kept the default billed rate (within 0.02), clear custom so it stays default
       if (inv) {
@@ -3307,6 +3429,12 @@ HTML_CONTENT = """<!DOCTYPE html>
           agreed_pms = null;
         }
       }
+
+      if (saveBtn) {
+        saveBtn.disabled = true;
+        saveBtn.innerHTML = '⏳ Saving &amp; Syncing...';
+      }
+      showModalStatus(true, '⏳ Saving rates, recalculating ledger, and updating audit log...');
 
       try {
         const res = await fetch('/api/save-rates', {
@@ -3324,13 +3452,26 @@ HTML_CONTENT = """<!DOCTYPE html>
         if (res.status === 401) { window.location.href = '/login'; return; }
         const ans = await res.json();
         if (ans.success) {
+          const savedInv = currentInvoiceNo;
+          if (ans.state) {
+            appState = ans.state;
+            renderDashboard();
+          } else {
+            await loadState(0, true);
+          }
           closeModal();
-          await loadState();
+          const syncSuffix = ans.cloud_synced ? ' & Backed Up to Cloud ☁️' : ' (Saved Locally 💾)';
+          showToast(true, `✅ Invoice #${savedInv} rates saved${syncSuffix}`);
         } else {
-          alert('Error saving rates: ' + (ans.error || 'Unknown error'));
+          showModalStatus(false, '❌ Error saving rates: ' + (ans.error || 'Unknown error'));
         }
       } catch (e) {
-        alert('Network error: ' + e);
+        showModalStatus(false, '❌ Network error: ' + e);
+      } finally {
+        if (saveBtn) {
+          saveBtn.disabled = false;
+          saveBtn.innerHTML = '💾 Save Rates & Update Ledger';
+        }
       }
     }
 
@@ -3553,6 +3694,143 @@ HTML_CONTENT = """<!DOCTYPE html>
       }
     }
 
+    let _auditTimer = null;
+    let _lastAuditEntries = [];
+    function debounceAuditSearch() {
+      if (_auditTimer) clearTimeout(_auditTimer);
+      _auditTimer = setTimeout(() => loadAuditLogTable(), 250);
+    }
+
+    async function loadAuditLogTable() {
+      const tbody = document.getElementById('audit-log-tbody');
+      const cloudPill = document.getElementById('audit-cloud-pill');
+      if (!tbody) return;
+      const cat = document.getElementById('auditCategoryFilter') ? document.getElementById('auditCategoryFilter').value : 'all';
+      const q = document.getElementById('auditSearchInput') ? document.getElementById('auditSearchInput').value.trim() : '';
+      try {
+        const url = `/api/audit-log?category=${encodeURIComponent(cat)}&q=${encodeURIComponent(q)}`;
+        const res = await fetch(url, { cache: 'no-store' });
+        if (res.status === 401) { window.location.href = '/login'; return; }
+        const data = await res.json();
+        if (!data.success) {
+          tbody.innerHTML = `<tr><td colspan="7" class="center" style="color:var(--danger);">${escHtml(data.error || 'Access denied')}</td></tr>`;
+          return;
+        }
+        if (cloudPill && data.cloud_sync) {
+          if (data.cloud_sync.enabled) {
+            cloudPill.className = 'badge badge-success';
+            cloudPill.textContent = `☁️ Cloud Sync: ${data.cloud_sync.repo}`;
+          } else {
+            cloudPill.className = 'badge badge-warning';
+            cloudPill.textContent = '💾 Local Mode (Cloud Sync Off)';
+          }
+        }
+        _lastAuditEntries = data.entries || [];
+        if (_lastAuditEntries.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="7" class="center" style="color:var(--text-muted); padding:26px;">No matching audit entries recorded yet. Any rate save, upload, or user change will appear here automatically.</td></tr>';
+          return;
+        }
+        let html = '';
+        _lastAuditEntries.forEach(entry => {
+          const actionColors = {
+            'RATE_UPDATE': 'badge-info',
+            'RATE_RESTORE': 'badge-warning',
+            'UPLOAD_BILL': 'badge-success',
+            'UPLOAD_CN': 'badge-success',
+            'UPLOAD_LEDGER': 'badge-success',
+            'USER_CREATE': 'badge-info',
+            'USER_UPDATE': 'badge-warning',
+            'USER_DELETE': 'badge-danger',
+            'PASSWORD_CHANGE': 'badge-warning'
+          };
+          const bClass = actionColors[entry.action] || 'badge-info';
+          let changesHtml = `<div style="font-weight:700; margin-bottom:4px;">${escHtml(entry.summary || '')}</div>`;
+          if (Array.isArray(entry.changes) && entry.changes.length > 0) {
+            changesHtml += entry.changes.map(c => `
+              <div style="font-size:11.5px; color:var(--text-muted); margin-top:2px;">
+                <span style="color:var(--text); font-weight:600;">${escHtml(c.label)}:</span>
+                <span class="mono" style="color:var(--danger);">${escHtml(c.old_value)}</span>
+                <span style="margin:0 4px;">→</span>
+                <span class="mono" style="color:var(--success); font-weight:700;">${escHtml(c.new_value)}</span>
+              </div>
+            `).join('');
+          }
+          const cloudHtml = entry.cloud_synced
+            ? `<span class="badge badge-success" title="${escHtml(entry.cloud_info || 'Backed up to Cloud')}">☁️ Cloud Saved</span>`
+            : `<span class="badge badge-warning" title="${escHtml(entry.cloud_info || 'Local Disk Only')}">💾 Local Only</span>`;
+          const restoreHtml = (entry.snapshot && entry.snapshot.invoice_no)
+            ? `<button class="btn btn-primary-sm" style="padding:4px 8px; font-size:11px;" onclick="restoreAuditSnapshot('${escHtml(entry.id)}', '${escHtml(entry.target)}')" title="Restore exact rates from before this change">↩️ Restore Prior</button>`
+            : `<span style="color:var(--text-dim); font-size:11px;">-</span>`;
+
+          html += `<tr>
+            <td class="mono" style="font-size:11.5px; white-space:nowrap;">${escHtml(entry.timestamp_ist || entry.timestamp_utc)}</td>
+            <td>
+              <div style="font-weight:700;">${escHtml(entry.user_name || entry.username)}</div>
+              <div style="font-size:10.5px; color:var(--text-muted);" class="mono">${escHtml(entry.username)} (${escHtml((entry.role || '').toUpperCase())})</div>
+            </td>
+            <td class="center"><span class="badge ${bClass}">${escHtml(entry.action)}</span></td>
+            <td class="bold mono" style="font-size:11.5px;">${escHtml(entry.target || '-')}</td>
+            <td>${changesHtml}</td>
+            <td class="center">${cloudHtml}</td>
+            <td class="center">${restoreHtml}</td>
+          </tr>`;
+        });
+        tbody.innerHTML = html;
+      } catch (e) {
+        tbody.innerHTML = `<tr><td colspan="7" class="center" style="color:var(--danger);">Error loading audit log: ${escHtml(e)}</td></tr>`;
+      }
+    }
+
+    async function restoreAuditSnapshot(entryId, targetLabel) {
+      if (!confirm(`Restore ${targetLabel} back to the exact rates recorded BEFORE this change?`)) return;
+      try {
+        const res = await fetch('/api/audit-log/restore', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ entry_id: entryId })
+        });
+        if (res.status === 401) { window.location.href = '/login'; return; }
+        const data = await res.json();
+        if (data.success) {
+          if (data.state) {
+            appState = data.state;
+            renderDashboard();
+          } else {
+            await loadState(0, true);
+          }
+          loadAuditLogTable();
+          showToast(true, `↩️ ${data.message || 'Prior rates restored'}${data.cloud_synced ? ' & Synced ☁️' : ''}`);
+        } else {
+          showToast(false, '❌ ' + (data.error || 'Restore failed'));
+        }
+      } catch (e) {
+        showToast(false, 'Network error: ' + e);
+      }
+    }
+
+    function exportAuditCsv() {
+      if (!_lastAuditEntries || _lastAuditEntries.length === 0) {
+        showToast(false, 'No audit entries loaded to export.');
+        return;
+      }
+      const escCsv = v => '"' + String(v || '').replace(/"/g, '""') + '"';
+      const rows = [['Timestamp (IST)', 'Username', 'Display Name', 'Role', 'Action', 'Target', 'Summary', 'Changes', 'Cloud Synced', 'IP']];
+      _lastAuditEntries.forEach(e => {
+        const ch = (e.changes || []).map(c => `${c.label}: ${c.old_value} -> ${c.new_value}`).join(' | ');
+        rows.push([e.timestamp_ist, e.username, e.user_name, e.role, e.action, e.target, e.summary, ch, e.cloud_synced ? 'YES' : 'NO', e.client_ip]);
+      });
+      const csv = rows.map(r => r.map(escCsv).join(',')).join('\\n');
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `GGL_Audit_Log_${new Date().toISOString().slice(0,10)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    }
+
     // Modal UX: Close on Escape key press or clicking backdrop
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
@@ -3576,6 +3854,35 @@ HTML_CONTENT = """<!DOCTYPE html>
 </body>
 </html>
 """
+
+def _record_and_sync(user, action, category, target, summary, changes=None, snapshot=None, sync_paths=None, client_ip='unknown'):
+    """Write persistent admin audit log entry and atomically sync changed files to private GitHub backup."""
+    sync_enabled = cloud_sync.is_enabled()
+    entry = audit_logger.record(
+        user=user,
+        action=action,
+        category=category,
+        target=target,
+        summary=summary,
+        changes=changes or [],
+        snapshot=snapshot,
+        client_ip=client_ip,
+        cloud_synced=sync_enabled,
+        cloud_info=('Synced to private GitHub vault' if sync_enabled else 'Saved to local disk'),
+    )
+    paths = list(sync_paths or [])
+    if 'audit_log.json' not in paths:
+        paths.append('audit_log.json')
+    if sync_enabled:
+        synced, sync_info = cloud_sync.push_files(
+            DATA_DIR,
+            paths,
+            f"[{action}] {target} by {(user or {}).get('username', 'system')}"
+        )
+        if not synced:
+            audit_logger.mark_cloud_status(entry['id'], False, sync_info)
+        return entry, synced, sync_info
+    return entry, False, 'Local disk only'
 
 def get_full_state_dict(user=None):
     engine.load()
@@ -3784,6 +4091,19 @@ class RequestHandler(BaseHTTPRequestHandler):
             if not user:
                 return
             self._send_json(200, {'success': True, 'users': auth_manager.list_users(), 'roles': ROLES})
+        elif parsed_path == '/api/audit-log':
+            user = self._require_auth_api('manage_users')
+            if not user:
+                return
+            query = parse_qs(urlparse(self.path).query)
+            cat = query.get('category', ['all'])[0]
+            q = query.get('q', [''])[0]
+            entries = audit_logger.list_entries(category=cat, search=q, limit=300)
+            self._send_json(200, {
+                'success': True,
+                'entries': entries,
+                'cloud_sync': cloud_sync.get_status(),
+            })
         elif parsed_path == '/api/view-pdf':
             user = self._get_current_user()
             if not user:
@@ -3915,7 +4235,13 @@ class RequestHandler(BaseHTTPRequestHandler):
                 req.get('new_password', '')
             )
             if ok:
-                self._send_json(200, {'success': True, 'message': msg})
+                _, synced, sync_info = _record_and_sync(
+                    user, 'PASSWORD_CHANGE', 'security', f"User '{user['username']}'",
+                    f"Account '{user['username']}' updated its password.",
+                    sync_paths=['users.json'],
+                    client_ip=self._get_client_ip(),
+                )
+                self._send_json(200, {'success': True, 'message': msg, 'cloud_synced': synced})
             else:
                 self._send_json(400, {'success': False, 'error': msg})
             return
@@ -3938,6 +4264,13 @@ class RequestHandler(BaseHTTPRequestHandler):
             if c_err:
                 self._send_json(400, {'success': False, 'error': c_err})
             else:
+                _record_and_sync(
+                    user, 'USER_CREATE', 'security', f"User '{created['username']}'",
+                    f"Created user '{created['username']}' with role '{created['role']}'.",
+                    changes=[{'field': 'role', 'label': 'Initial Role', 'old_value': '-', 'new_value': created['role']}],
+                    sync_paths=['users.json'],
+                    client_ip=self._get_client_ip(),
+                )
                 self._send_json(200, {'success': True, 'user': created})
             return
 
@@ -3950,6 +4283,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 msg, code = err
                 self._send_json(code, {'success': False, 'error': msg})
                 return
+            target_uname = (req.get('username', '') or '').strip().lower()
+            before_user = next((u for u in auth_manager.list_users() if u['username'] == target_uname), None)
             updated, u_err = auth_manager.update_user(
                 user['username'],
                 req.get('username', ''),
@@ -3961,6 +4296,21 @@ class RequestHandler(BaseHTTPRequestHandler):
             if u_err:
                 self._send_json(400, {'success': False, 'error': u_err})
             else:
+                changes = []
+                if before_user:
+                    if before_user.get('role') != updated.get('role'):
+                        changes.append({'field': 'role', 'label': 'Role', 'old_value': before_user.get('role'), 'new_value': updated.get('role')})
+                    if before_user.get('active') != updated.get('active'):
+                        changes.append({'field': 'active', 'label': 'Status', 'old_value': str(before_user.get('active')), 'new_value': str(updated.get('active'))})
+                if req.get('new_password'):
+                    changes.append({'field': 'password', 'label': 'Password Reset', 'old_value': '****', 'new_value': 'Updated by Admin'})
+                _record_and_sync(
+                    user, 'USER_UPDATE', 'security', f"User '{updated['username']}'",
+                    f"Updated user '{updated['username']}' settings.",
+                    changes=changes,
+                    sync_paths=['users.json'],
+                    client_ip=self._get_client_ip(),
+                )
                 self._send_json(200, {'success': True, 'user': updated})
             return
 
@@ -3975,9 +4325,98 @@ class RequestHandler(BaseHTTPRequestHandler):
                 return
             ok, msg = auth_manager.delete_user(user['username'], req.get('username', ''))
             if ok:
+                target_u = (req.get('username', '') or '').strip().lower()
+                _record_and_sync(
+                    user, 'USER_DELETE', 'security', f"User '{target_u}'",
+                    f"Deleted user account '{target_u}'.",
+                    sync_paths=['users.json'],
+                    client_ip=self._get_client_ip(),
+                )
                 self._send_json(200, {'success': True, 'message': msg})
             else:
                 self._send_json(400, {'success': False, 'error': msg})
+            return
+
+        if parsed_path == '/api/audit-log/restore':
+            user = self._require_auth_api('manage_users')
+            if not user:
+                return
+            req, err = self._read_json_body()
+            if err:
+                msg, code = err
+                self._send_json(code, {'success': False, 'error': msg})
+                return
+            entry_id = req.get('entry_id', '')
+            entry = audit_logger.get_entry(entry_id)
+            if not entry or not entry.get('snapshot') or not entry['snapshot'].get('invoice_no'):
+                self._send_json(404, {'success': False, 'error': 'Restorable rate snapshot not found for this entry.'})
+                return
+            snap = entry['snapshot']
+            inv_no = snap['invoice_no']
+            engine.load()
+            if inv_no not in engine.invoices:
+                self._send_json(404, {'success': False, 'error': f'Invoice #{inv_no} not found.'})
+                return
+
+            cur_inv = engine.invoices[inv_no]
+            cur_snapshot = {
+                'invoice_no': inv_no,
+                'rates': {str(it['sr']): it.get('agreed_rate') for it in cur_inv.get('items', [])},
+                'agreed_fe_rate': cur_inv.get('agreed_fe_rate'),
+                'agreed_fe': cur_inv.get('agreed_fe'),
+                'agreed_pms_rate': cur_inv.get('agreed_pms_rate'),
+                'agreed_pms': cur_inv.get('agreed_pms'),
+            }
+            old_ov = cur_inv.get('diff_overbilled')
+
+            engine.set_agreed_rates_and_surcharges(
+                inv_no,
+                rates=snap.get('rates', {}),
+                agreed_fe_rate=snap.get('agreed_fe_rate'),
+                agreed_fe=snap.get('agreed_fe'),
+                agreed_pms_rate=snap.get('agreed_pms_rate'),
+                agreed_pms=snap.get('agreed_pms'),
+            )
+            generate_reconciliation_workbook(engine, EXCEL_PATH)
+            new_inv = engine.invoices[inv_no]
+            new_ov = new_inv.get('diff_overbilled')
+
+            changes = []
+            for it in new_inv.get('items', []):
+                sr_str = str(it['sr'])
+                prev_r = cur_snapshot['rates'].get(sr_str)
+                restored_r = it.get('agreed_rate')
+                if prev_r != restored_r:
+                    changes.append({
+                        'field': f'item_{sr_str}',
+                        'label': f"Sr#{sr_str} {it.get('desc', '')} ({it.get('mm')}mm)",
+                        'old_value': f"₹{prev_r}" if prev_r is not None else 'Not Set',
+                        'new_value': f"₹{restored_r}" if restored_r is not None else 'Not Set',
+                    })
+            if old_ov != new_ov:
+                changes.append({
+                    'field': 'diff_overbilled',
+                    'label': 'Glass RD Overbilled',
+                    'old_value': f"₹{old_ov:,.2f}" if old_ov is not None else '-',
+                    'new_value': f"₹{new_ov:,.2f}" if new_ov is not None else '-',
+                })
+
+            _, synced, sync_info = _record_and_sync(
+                user, 'RATE_RESTORE', 'rates',
+                f"Invoice #{inv_no} ({new_inv.get('month_key', '')})",
+                f"Restored Invoice #{inv_no} rates from audit entry {entry.get('timestamp_ist', entry_id)}.",
+                changes=changes,
+                snapshot=cur_snapshot,
+                sync_paths=['recon_state.json'],
+                client_ip=self._get_client_ip(),
+            )
+            self._send_json(200, {
+                'success': True,
+                'message': f"Restored Invoice #{inv_no} rates",
+                'cloud_synced': synced,
+                'cloud_info': sync_info,
+                'state': get_full_state_dict(user=user),
+            })
             return
 
         if parsed_path == '/api/save-rates':
@@ -3996,6 +4435,17 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {'success': False, 'error': f'Invoice #{inv_no} not found in database.'})
                 return
 
+            prev_inv = engine.invoices[inv_no]
+            old_snapshot = {
+                'invoice_no': inv_no,
+                'rates': {str(it['sr']): it.get('agreed_rate') for it in prev_inv.get('items', [])},
+                'agreed_fe_rate': prev_inv.get('agreed_fe_rate'),
+                'agreed_fe': prev_inv.get('agreed_fe'),
+                'agreed_pms_rate': prev_inv.get('agreed_pms_rate'),
+                'agreed_pms': prev_inv.get('agreed_pms'),
+            }
+            old_ov = prev_inv.get('diff_overbilled')
+
             rates = req.get('rates', {})
             agreed_fe_rate = req.get('agreed_fe_rate')
             agreed_fe = req.get('agreed_fe')
@@ -4012,7 +4462,61 @@ class RequestHandler(BaseHTTPRequestHandler):
                     agreed_pms=agreed_pms
                 )
                 generate_reconciliation_workbook(engine, EXCEL_PATH)
-                res = {'success': True}
+                new_inv = engine.invoices[inv_no]
+                new_ov = new_inv.get('diff_overbilled')
+
+                changes = []
+                for it in new_inv.get('items', []):
+                    sr_str = str(it['sr'])
+                    old_r = old_snapshot['rates'].get(sr_str)
+                    new_r = it.get('agreed_rate')
+                    if old_r != new_r:
+                        changes.append({
+                            'field': f'item_{sr_str}',
+                            'label': f"Sr#{sr_str} {it.get('desc', '')} ({it.get('mm')}mm)",
+                            'old_value': f"₹{old_r}" if old_r is not None else 'Not Set',
+                            'new_value': f"₹{new_r}" if new_r is not None else 'Not Set',
+                        })
+                if old_snapshot['agreed_fe_rate'] != new_inv.get('agreed_fe_rate') or old_snapshot['agreed_fe'] != new_inv.get('agreed_fe'):
+                    old_fe_lbl = f"₹{old_snapshot['agreed_fe_rate']}/sqmm" if old_snapshot['agreed_fe_rate'] is not None else 'Default (Billed)'
+                    new_fe_lbl = f"₹{new_inv.get('agreed_fe_rate')}/sqmm" if new_inv.get('agreed_fe_rate') is not None else 'Default (Billed)'
+                    if old_fe_lbl != new_fe_lbl:
+                        changes.append({'field': 'agreed_fe', 'label': 'F&E Surcharge', 'old_value': old_fe_lbl, 'new_value': new_fe_lbl})
+                if old_snapshot['agreed_pms_rate'] != new_inv.get('agreed_pms_rate') or old_snapshot['agreed_pms'] != new_inv.get('agreed_pms'):
+                    old_pms_lbl = f"₹{old_snapshot['agreed_pms_rate']}/sqmm" if old_snapshot['agreed_pms_rate'] is not None else 'Default (Billed)'
+                    new_pms_lbl = f"₹{new_inv.get('agreed_pms_rate')}/sqmm" if new_inv.get('agreed_pms_rate') is not None else 'Default (Billed)'
+                    if old_pms_lbl != new_pms_lbl:
+                        changes.append({'field': 'agreed_pms', 'label': 'PMS Surcharge', 'old_value': old_pms_lbl, 'new_value': new_pms_lbl})
+                if old_ov != new_ov:
+                    changes.append({
+                        'field': 'diff_overbilled',
+                        'label': 'Glass RD Overbilled',
+                        'old_value': f"₹{old_ov:,.2f}" if old_ov is not None else '-',
+                        'new_value': f"₹{new_ov:,.2f}" if new_ov is not None else '-',
+                    })
+
+                m_key = new_inv.get('month_key') or new_inv.get('invoice_date', '')[:7]
+                summary_txt = (
+                    ', '.join(f"{c['label']}: {c['old_value']} → {c['new_value']}" for c in changes[:3])
+                    if changes else f"Saved Invoice #{inv_no} ({m_key}) rates (no net change)."
+                )
+                _, synced, sync_info = _record_and_sync(
+                    user,
+                    'RATE_UPDATE',
+                    'rates',
+                    f"Invoice #{inv_no} ({m_key})",
+                    summary_txt,
+                    changes=changes,
+                    snapshot=old_snapshot if changes else None,
+                    sync_paths=['recon_state.json'],
+                    client_ip=self._get_client_ip(),
+                )
+                res = {
+                    'success': True,
+                    'cloud_synced': synced,
+                    'cloud_info': sync_info,
+                    'state': get_full_state_dict(user=user),
+                }
             except Exception as e:
                 res = {'success': False, 'error': f'Error saving agreed rates: {str(e)}'}
 
@@ -4085,7 +4589,13 @@ class RequestHandler(BaseHTTPRequestHandler):
                         engine.add_invoice(inv)
                         generate_reconciliation_workbook(engine, EXCEL_PATH)
                         shutil.copyfile(dest_path, os.path.join(PDF_STORE_DIR, f"{inv_no}.pdf"))
-                        res = {'success': True, 'invoice': inv}
+                        _, synced, sync_info = _record_and_sync(
+                            user, 'UPLOAD_BILL', 'uploads', f"Invoice #{inv_no}",
+                            f"Uploaded invoice PDF #{inv_no} dated {inv.get('invoice_date')} (₹{inv.get('total_amount', 0):,.2f}).",
+                            sync_paths=['recon_state.json', f"pdf_store/{inv_no}.pdf"],
+                            client_ip=self._get_client_ip(),
+                        )
+                        res = {'success': True, 'invoice': inv, 'cloud_synced': synced}
 
             elif parsed_path == '/api/upload-cn':
                 try:
@@ -4112,7 +4622,13 @@ class RequestHandler(BaseHTTPRequestHandler):
                         engine.add_credit_note(cn)
                         generate_reconciliation_workbook(engine, EXCEL_PATH)
                         shutil.copyfile(dest_path, os.path.join(PDF_STORE_DIR, f"{cn_no}.pdf"))
-                        res = {'success': True, 'credit_note': cn}
+                        _, synced, sync_info = _record_and_sync(
+                            user, 'UPLOAD_CN', 'uploads', f"CN #{cn_no}",
+                            f"Uploaded credit note #{cn_no} ({cn.get('cn_type')}) dated {cn.get('cn_date')} (₹{cn.get('total_amount', 0):,.2f}).",
+                            sync_paths=['recon_state.json', f"pdf_store/{cn_no}.pdf"],
+                            client_ip=self._get_client_ip(),
+                        )
+                        res = {'success': True, 'credit_note': cn, 'cloud_synced': synced}
 
             else: # /api/upload-ledger
                 try:
@@ -4156,7 +4672,13 @@ class RequestHandler(BaseHTTPRequestHandler):
                         cb = ledger_data.get('closing_balance', 0.0)
                         cb_str = f"-₹{abs(cb):,.2f} Cr" if cb < 0 else f"₹{cb:,.2f} Dr"
                         msg = f"GGL Statement updated successfully! {diff_count} new transaction(s) incorporated. Updated closing balance: {cb_str}" if diff_count > 0 else f"GGL Statement of Account updated successfully with {len(new_entries)} transactions."
-                        res = {'success': True, 'ledger': ledger_data, 'message': msg}
+                        _, synced, sync_info = _record_and_sync(
+                            user, 'UPLOAD_LEDGER', 'uploads', 'GGL Official Statement',
+                            msg,
+                            sync_paths=['recon_state.json', 'pdf_store/GGL_LEDGER_26_27.pdf', f"pdf_store/{history_name}"],
+                            client_ip=self._get_client_ip(),
+                        )
+                        res = {'success': True, 'ledger': ledger_data, 'message': msg, 'cloud_synced': synced}
                     
             self._send_json(200, res)
         else:

@@ -109,14 +109,25 @@ class ReconEngine:
     def save(self):
         with self.lock:
             os.makedirs(os.path.dirname(self.data_file), exist_ok=True)
+            extra = {}
+            if os.path.exists(self.data_file):
+                try:
+                    with open(self.data_file, 'r') as ef:
+                        prev = json.load(ef)
+                        if isinstance(prev, dict) and 'ledger_25_26' in prev:
+                            extra['ledger_25_26'] = prev['ledger_25_26']
+                except Exception:
+                    pass
+            payload = {
+                'invoices': self.invoices,
+                'credit_notes': self.credit_notes,
+                'ledger': self.ledger,
+                'last_updated': datetime.now().isoformat()
+            }
+            payload.update(extra)
             tmp_file = f"{self.data_file}.tmp.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}"
             with open(tmp_file, 'w') as f:
-                json.dump({
-                    'invoices': self.invoices,
-                    'credit_notes': self.credit_notes,
-                    'ledger': self.ledger,
-                    'last_updated': datetime.now().isoformat()
-                }, f, indent=2)
+                json.dump(payload, f, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_file, self.data_file)
@@ -846,14 +857,16 @@ class ReconEngine:
             'detail': f"All {audit.get('total_ledger_cns', 0)} Ledger CNs matched with uploaded PDFs"
         })
 
-        # 8. Net Grand Position Audit
+        # 8. Net Grand Position Audit (Dynamic Balance Verification)
         net_pos = round(rd_tot - tot_m_diff, 2)
-        net_expected = 7609.75
-        net_match = abs(net_pos - net_expected) < 0.05
+        cum_final = round(-m_recon[-1].get('cumulative_rd_balance', 0.0), 2) if m_recon else 0.0
+        net_match = abs(net_pos - cum_final) < 0.05
+        if not net_match:
+            errors.append(f"Net Position Mismatch: rd_tot-diff={net_pos} != running_cum={cum_final}")
         checks.append({
             'name': 'Net Grand Position Mathematical Audit',
             'status': 'PASS' if net_match else 'FAIL',
-            'detail': f'Net RD Position ₹{net_pos:,.2f} strictly verified across FY 26–27'
+            'detail': f'Net RD Position ₹{net_pos:,.2f} reconciles 100% with running cumulative ledger balance'
         })
 
         return {

@@ -581,20 +581,22 @@
       "actual_sgst": 60052.87,
       "actual_total": 787359.89,
       "diff_overbilled": 153094.11,
-      "agreed_fe_rate": 38.85,
-      "agreed_fe": 157513.5,
-      "agreed_pms_rate": 25.0,
-      "agreed_pms": 101360.04,
+      "agreed_fe_rate": null,
+      "agreed_fe": null,
+      "agreed_pms_rate": null,
+      "agreed_pms": null,
       "fe_rate_billed": 38.8499,
       "pms_rate_billed": 24.9997,
-      "fe_diff_base": -0.5,
-      "fe_diff_gst": -0.59,
+      "fe_diff_base": 0.0,
+      "fe_diff_gst": 0.0,
       "fe_cn_received": 0,
-      "fe_pending": -0.59,
-      "pms_diff_base": -1.04,
-      "pms_diff_gst": -1.23,
+      "fe_pending": 0.0,
+      "pms_diff_base": 0.0,
+      "pms_diff_gst": 0.0,
       "pms_cn_received": 0,
-      "pms_pending": -1.23
+      "pms_pending": 0.0,
+      "fe_is_custom": false,
+      "pms_is_custom": false
     }
   },
   "credit_notes": {
@@ -1375,5 +1377,5 @@
     ],
     "source_file": "upload_20261017_151746.pdf"
   },
-  "last_updated": "2026-11-12T15:29:01.764491"
+  "last_updated": "2026-12-03T16:42:47.728624"
 }

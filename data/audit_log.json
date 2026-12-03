@@ -1,0 +1,23 @@
+{
+  "entries": [
+    {
+      "id": "aud_init_20261203",
+      "timestamp_ist": "2026-12-03 16:44:01 IST",
+      "date_ist": "2026-12-03",
+      "timestamp_utc": "2026-12-03T11:14:01.396558+00:00",
+      "username": "system",
+      "user_name": "GGL-Recon Audit System",
+      "role": "admin",
+      "client_ip": "127.0.0.1",
+      "action": "SYSTEM_INIT",
+      "category": "security",
+      "target": "Audit Trail & Cloud Vault",
+      "summary": "Enabled automatic admin-only Change Audit Log and private 24/7 cloud backup sync.",
+      "changes": [],
+      "snapshot": null,
+      "cloud_synced": true,
+      "cloud_info": "Synced to private GitHub vault"
+    }
+  ],
+  "updated_at": "2026-12-03T11:14:01.396558+00:00"
+}
