@@ -77,16 +77,30 @@ class ReconEngine:
                 
                 if cntype == 'TONNAGE':
                     for t in search_texts:
-                        if 'JAN-MAR' in t:
+                        if 'JAN-MAR27' in t or 'JANTOMAR27' in t or 'Q4' in t:
+                            cn['target_month'] = '2026-Q4'; break
+                        elif 'JAN-MAR' in t:
                             cn['target_month'] = 'FY25-26-Q4'; break
-                        elif 'APR-JUN' in t or 'APRTOJUN' in t:
+                        elif 'APR-JUN' in t or 'APRTOJUN' in t or 'Q1' in t:
                             cn['target_month'] = '2026-Q1'; break
-                        elif 'JULTOSEP' in t or 'JUL-SEP' in t or 'JUL TO SEP' in t:
+                        elif 'JULTOSEP' in t or 'JUL-SEP' in t or 'JUL TO SEP' in t or 'Q2' in t:
                             cn['target_month'] = '2026-Q2'; break
+                        elif 'OCT-DEC' in t or 'OCTTODEC' in t or 'OCT TO DEC' in t or 'Q3' in t:
+                            cn['target_month'] = '2026-Q3'; break
                 else:
                     found_month = False
                     for t in search_texts:
-                        if any(k in t for k in ['OCT26', 'OCT 26', 'OCT-2026']):
+                        if any(k in t for k in ['MAR27', 'MAR 27', 'MAR-2027', 'MARCH 27']):
+                            cn['target_month'] = '2027-03'; found_month = True; break
+                        elif any(k in t for k in ['FEB27', 'FEB 27', 'FEB-2027', 'FEBRUARY 27']):
+                            cn['target_month'] = '2027-02'; found_month = True; break
+                        elif any(k in t for k in ['JAN27', 'JAN 27', 'JAN-2027', 'JANUARY 27']):
+                            cn['target_month'] = '2027-01'; found_month = True; break
+                        elif any(k in t for k in ['DEC26', 'DEC 26', 'DEC-2026', 'DECEMBER 26']):
+                            cn['target_month'] = '2026-12'; found_month = True; break
+                        elif any(k in t for k in ['NOV26', 'NOV 26', 'NOV-2026', 'NOVEMBER 26']):
+                            cn['target_month'] = '2026-11'; found_month = True; break
+                        elif any(k in t for k in ['OCT26', 'OCT 26', 'OCT-2026', 'OCTOBER 26']):
                             cn['target_month'] = '2026-10'; found_month = True; break
                         elif any(k in t for k in ['SEP26', 'SEP 26', 'SEP-2026', 'ARD SEP26']):
                             cn['target_month'] = '2026-09'; found_month = True; break
@@ -837,15 +851,25 @@ class ReconEngine:
             'detail': f'Billed ₹{tot_m_billed:,.2f} & Overbilled ₹{tot_m_diff:,.2f} reconcile 100%'
         })
 
-        # 6. Surcharge Segregation Check
+        # 6. Surcharge Segregation Check (Dynamic across all months & future FY 26-27 uploads)
         fe_tot = round(sum(m.get('fe_received', 0.0) for m in m_recon), 2)
         pms_tot = round(sum(m.get('pms_received', 0.0) for m in m_recon), 2)
         rd_tot = round(sum(m.get('rd_settled_total', 0.0) for m in m_recon), 2)
-        fe_pms_isolated = (fe_tot == 25280.00 and pms_tot == 0.0)
+        active_months = {m['month_key'] for m in m_recon}
+        expected_fe_cns = round(sum(c.get('total_amount', 0.0) for c in self.credit_notes.values() if c.get('cn_type') == 'FE_ADJ' and c.get('target_month') in active_months), 2)
+        expected_pms_cns = round(sum(c.get('total_amount', 0.0) for c in self.credit_notes.values() if c.get('cn_type') == 'PMS_RET' and c.get('target_month') in active_months), 2)
+        expected_rd_ard = round(sum(c.get('total_amount', 0.0) for c in self.credit_notes.values() if c.get('cn_type') in ('RD', 'ARD') and c.get('target_month') in active_months), 2)
+        fe_pms_isolated = (
+            abs(fe_tot - expected_fe_cns) < 0.05
+            and abs(pms_tot - expected_pms_cns) < 0.05
+            and abs(rd_tot - expected_rd_ard) < 0.05
+        )
+        if not fe_pms_isolated:
+            errors.append(f"Surcharge Segregation Error: fe={fe_tot}/{expected_fe_cns}, pms={pms_tot}/{expected_pms_cns}, rd={rd_tot}/{expected_rd_ard}")
         checks.append({
             'name': 'Surcharge Segregation Verification',
             'status': 'PASS' if fe_pms_isolated else 'FAIL',
-            'detail': f'F&E CNs (₹{fe_tot:,.2f}) completely isolated from RD/ARD (₹{rd_tot:,.2f})'
+            'detail': f'F&E CNs (₹{fe_tot:,.2f}) & PMS CNs (₹{pms_tot:,.2f}) strictly isolated from RD/ARD (₹{rd_tot:,.2f})'
         })
 
         # 7. GGL Statement Ledger Cross-Audit

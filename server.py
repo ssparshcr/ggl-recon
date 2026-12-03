@@ -3,6 +3,7 @@ import sys
 import json
 import shutil
 import hashlib
+import threading
 from email.parser import BytesParser
 from email.policy import default as email_policy
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -18,7 +19,7 @@ if os.path.isdir(LOCAL_PKGS) and LOCAL_PKGS not in sys.path:
 if BASE_DIR not in sys.path:
     sys.path.append(BASE_DIR)
 
-from pdf_parser import parse_invoice_pdf, parse_credit_note_pdf, parse_ledger_pdf
+from pdf_parser import parse_invoice_pdf, parse_credit_note_pdf, parse_ledger_pdf, classify_pdf_type
 from engine import ReconEngine
 from excel_generator import generate_reconciliation_workbook
 from pdf_report_generator import generate_monthly_claim_pdf
@@ -45,6 +46,7 @@ if cloud_sync.is_enabled():
 engine = ReconEngine(data_file=os.path.join(DATA_DIR, 'recon_state.json'))
 auth_manager = AuthManager(DATA_DIR)
 audit_logger = AuditLogger(DATA_DIR)
+_mutation_lock = threading.Lock()
 
 MAX_JSON_BYTES = 1 * 1024 * 1024      # 1 MB max JSON payload
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024   # 25 MB max PDF upload
@@ -1738,7 +1740,7 @@ HTML_CONTENT = """<!DOCTYPE html>
         <div class="kpi-subtext">RD, ARD & F&E refund notes</div>
       </div>
       <div class="kpi-card highlight" id="kpi-card-net">
-        <div class="kpi-tag" style="color:var(--success)">Surplus Position</div>
+        <div class="kpi-tag" id="kpi-net-tag" style="color:var(--success)">Surplus Position</div>
         <div class="kpi-title" id="kpi-net-title">NET RATE DIFFERENCE POSITION</div>
         <div class="kpi-value" id="kpi-net-val">₹0.00</div>
         <div class="kpi-subtext" id="kpi-net-sub">Cumulative extra credit in your favor</div>
@@ -1786,28 +1788,23 @@ HTML_CONTENT = """<!DOCTYPE html>
       </div>
     </div>
 
-    <!-- 3 Drag-and-Drop Upload Boxes -->
-    <div class="upload-grid" id="upload-grid-wrap">
-      <div class="upload-card">
-        <input type="file" class="upload-input" accept=".pdf" onchange="uploadFile(this, '/api/upload-bill')">
-        <div class="upload-icon">📄</div>
-        <div class="upload-title">Upload GGL Invoice / Bill (PDF)</div>
-        <div class="upload-desc">Drop new dispatch invoice. Auto-extracts dimensions, SQM, MM, Billed Rate & Surcharges.</div>
-        <div class="upload-chip">Drop PDF here or click to browse</div>
-      </div>
-      <div class="upload-card">
-        <input type="file" class="upload-input" accept=".pdf" onchange="uploadFile(this, '/api/upload-cn')">
-        <div class="upload-icon">🏷️</div>
-        <div class="upload-title">Upload Credit Note (PDF)</div>
-        <div class="upload-desc">Drop Rate Difference (RD), ARD, Cash Discount (CD), or F&E refund credit notes.</div>
-        <div class="upload-chip">Drop PDF here or click to browse</div>
-      </div>
-      <div class="upload-card">
-        <input type="file" class="upload-input" accept=".pdf" onchange="uploadFile(this, '/api/upload-ledger')">
-        <div class="upload-icon">📋</div>
-        <div class="upload-title">Upload GGL Statement / Ledger (PDF)</div>
-        <div class="upload-desc">Drop company statement to auto-update payments, closing balance, and audit for missing CNs.</div>
-        <div class="upload-chip">Drop PDF here or click to browse</div>
+    <!-- Single Smart Drag-and-Drop Upload Box (Auto-Detects Invoice, Credit Note, or Statement PDF) -->
+    <div id="upload-grid-wrap" style="margin-bottom:24px;">
+      <div class="upload-card" id="unified-upload-card" style="padding:22px 26px; display:flex; align-items:center; justify-content:space-between; gap:18px; text-align:left; flex-wrap:wrap;" ondragover="onUnifiedDragOver(event)" ondragleave="onUnifiedDragLeave(event)" ondrop="onUnifiedDrop(event)">
+        <input type="file" id="unifiedUploadInput" class="upload-input" accept=".pdf" onchange="uploadFile(this, '/api/upload-document')">
+        <div style="display:flex; align-items:center; gap:16px; flex:1; min-width:260px;">
+          <div class="upload-icon" id="unified-upload-icon" style="margin-bottom:0; font-size:34px; flex-shrink:0;">📤</div>
+          <div>
+            <div class="upload-title" id="unified-upload-title" style="font-size:15px;">Upload GGL Document (Invoice / Bill, Credit Note, or GGL Statement PDF)</div>
+            <div class="upload-desc" id="unified-upload-desc" style="margin-top:4px; font-size:12px;">
+              One smart box for everything: drop any official PDF here and the system automatically detects whether it is a <strong>Tax Invoice / Bill</strong>, <strong>Credit Note (RD / ARD / CD / F&amp;E / PMS)</strong>, or <strong>GGL Statement / Ledger</strong>, archives it, updates calculations, and saves it to the Admin Audit Log.
+            </div>
+          </div>
+        </div>
+        <div style="display:flex; align-items:center; gap:8px; flex-shrink:0;">
+          <span class="badge badge-info">Auto-Detect PDF</span>
+          <div class="upload-chip" id="unified-upload-chip" style="margin-top:0; padding:8px 14px; font-size:12px;">📂 Drop PDF or Click to Browse</div>
+        </div>
       </div>
     </div>
 
@@ -2182,6 +2179,7 @@ HTML_CONTENT = """<!DOCTYPE html>
         </div>
         <div class="section-actions">
           <span id="audit-cloud-pill" class="badge badge-info">☁️ Checking Sync...</span>
+          <a href="/api/backup-json" download class="btn btn-primary-sm" style="text-decoration:none;" title="Download full state & audit JSON backup">💾 Backup JSON</a>
           <button class="btn btn-primary-sm" onclick="exportAuditCsv()">📥 Export CSV</button>
           <button class="btn btn-primary-sm" onclick="loadAuditLogTable()">🔄 Refresh Log</button>
         </div>
@@ -2521,7 +2519,7 @@ HTML_CONTENT = """<!DOCTYPE html>
       const uploadGrid = document.getElementById('upload-grid-wrap');
       const roBanner = document.getElementById('readonly-banner');
       const quickBar = document.getElementById('quick-edit-bar');
-      if (uploadGrid) uploadGrid.style.display = canEdit ? 'grid' : 'none';
+      if (uploadGrid) uploadGrid.style.display = canEdit ? 'block' : 'none';
       if (roBanner) roBanner.style.display = canEdit ? 'none' : 'flex';
       if (quickBar) quickBar.style.display = canEdit ? 'flex' : 'none';
 
@@ -2627,17 +2625,27 @@ HTML_CONTENT = """<!DOCTYPE html>
         if (document.getElementById('kpi-overbilled')) document.getElementById('kpi-overbilled').textContent = fmt(totDiff);
         if (document.getElementById('kpi-settled')) document.getElementById('kpi-settled').textContent = fmt(totSettled);
         
-        if (document.getElementById('kpi-card-net')) {
-          if (netPosition >= 0) {
-            document.getElementById('kpi-card-net').className = 'kpi-card highlight';
+        const netCardEl = document.getElementById('kpi-card-net');
+        const netTagEl = document.getElementById('kpi-net-tag');
+        if (netCardEl) {
+          if (netPosition > 10) {
+            netCardEl.className = 'kpi-card highlight';
+            if (netTagEl) { netTagEl.textContent = 'Surplus Position'; netTagEl.style.color = 'var(--success)'; }
             document.getElementById('kpi-net-title').textContent = 'NET EXTRA CREDIT (FY 26-27)';
             document.getElementById('kpi-net-val').textContent = '+' + fmt(netPosition);
             document.getElementById('kpi-net-sub').textContent = 'GGL has credited more than overbilling';
-          } else {
-            document.getElementById('kpi-card-net').className = 'kpi-card danger';
+          } else if (netPosition < -10) {
+            netCardEl.className = 'kpi-card danger';
+            if (netTagEl) { netTagEl.textContent = 'Claim Pending'; netTagEl.style.color = 'var(--danger)'; }
             document.getElementById('kpi-net-title').textContent = 'NET PENDING RATE DIFF';
             document.getElementById('kpi-net-val').textContent = '-' + fmt(Math.abs(netPosition));
-            document.getElementById('kpi-net-sub').textContent = 'Awaiting credit notes from GGL';
+            document.getElementById('kpi-net-sub').textContent = 'Pending rate difference receivable from GGL';
+          } else {
+            netCardEl.className = 'kpi-card highlight';
+            if (netTagEl) { netTagEl.textContent = 'Settled Position'; netTagEl.style.color = 'var(--success)'; }
+            document.getElementById('kpi-net-title').textContent = 'NET RATE DIFF (BALANCED)';
+            document.getElementById('kpi-net-val').textContent = fmt(0);
+            document.getElementById('kpi-net-sub').textContent = '100% Settled across FY 26-27';
           }
         }
 
@@ -3089,6 +3097,28 @@ HTML_CONTENT = """<!DOCTYPE html>
       }
     }
 
+    function onUnifiedDragOver(e) {
+      e.preventDefault();
+      const card = document.getElementById('unified-upload-card');
+      if (card) { card.style.borderColor = 'var(--primary)'; card.style.background = 'var(--primary-glow-subtle)'; }
+    }
+    function onUnifiedDragLeave(e) {
+      const card = document.getElementById('unified-upload-card');
+      if (card) { card.style.borderColor = ''; card.style.background = ''; }
+    }
+    function onUnifiedDrop(e) {
+      e.preventDefault();
+      onUnifiedDragLeave(e);
+      if (!canEditRates()) {
+        showToast(false, '🔒 Read-Only Access: Only Admin or Editor accounts can upload documents.');
+        return;
+      }
+      const files = e.dataTransfer && e.dataTransfer.files;
+      if (files && files.length > 0) {
+        uploadFile({ files: [files[0]], value: '' }, '/api/upload-document');
+      }
+    }
+
     async function uploadFile(input, endpoint) {
       if (!canEditRates()) {
         alert('🔒 Read-Only Access: Only authorized Admin or Editor accounts can upload documents.');
@@ -3099,23 +3129,31 @@ HTML_CONTENT = """<!DOCTYPE html>
       const file = input.files[0];
       const formData = new FormData();
       formData.append('file', file);
+
+      const chip = document.getElementById('unified-upload-chip');
+      const origChip = chip ? chip.innerHTML : '';
+      if (chip) chip.innerHTML = '⏳ Auto-Detecting &amp; Processing...';
       
       try {
-        const res = await fetch(endpoint, { method: 'POST', body: formData });
+        const res = await fetch(endpoint || '/api/upload-document', { method: 'POST', body: formData });
         if (res.status === 401) { window.location.href = '/login'; return; }
         const result = await res.json();
         if (result.success) {
           const syncSuffix = result.cloud_synced ? ' & Backed Up to Cloud ☁️' : '';
-          if (endpoint === '/api/upload-bill') {
+          const dtype = result.detected_type || (endpoint === '/api/upload-bill' ? 'bill' : (endpoint === '/api/upload-ledger' ? 'ledger' : 'cn'));
+          if (dtype === 'bill' && result.invoice) {
             await loadState(0, true);
             openRateModal(result.invoice.invoice_no);
-            showToast(true, `✅ Invoice #${result.invoice.invoice_no} uploaded & archived${syncSuffix}`);
-          } else if (endpoint === '/api/upload-ledger') {
+            showToast(true, `✅ Detected Tax Invoice #${result.invoice.invoice_no} — archived${syncSuffix}`);
+          } else if (dtype === 'ledger') {
             await loadState(0, true);
-            showToast(true, `✅ ${result.message || 'GGL Statement uploaded'}${syncSuffix}`);
+            showToast(true, `✅ Detected GGL Statement — ${result.message || 'updated'}${syncSuffix}`);
+          } else if (result.credit_note) {
+            await loadState(0, true);
+            showToast(true, `✅ Detected Credit Note #${result.credit_note.cn_no} (${result.credit_note.cn_type}) — reconciled${syncSuffix}`);
           } else {
             await loadState(0, true);
-            showToast(true, `✅ Credit Note #${result.credit_note.cn_no} uploaded & reconciled${syncSuffix}`);
+            showToast(true, `✅ Document uploaded & reconciled${syncSuffix}`);
           }
         } else {
           if (result.is_duplicate) {
@@ -3126,6 +3164,8 @@ HTML_CONTENT = """<!DOCTYPE html>
         }
       } catch (e) {
         alert('Upload error: ' + e);
+      } finally {
+        if (chip && origChip) chip.innerHTML = origChip;
       }
       input.value = '';
     }
@@ -4195,6 +4235,29 @@ class RequestHandler(BaseHTTPRequestHandler):
                 'entries': entries,
                 'cloud_sync': cloud_sync.get_status(),
             })
+        elif parsed_path == '/api/backup-json':
+            user = self._require_auth_api('manage_users')
+            if not user:
+                return
+            engine.load()
+            backup_payload = {
+                'exported_at': datetime.now().isoformat(),
+                'exported_by': user.get('username'),
+                'recon_state': {
+                    'invoices': engine.invoices,
+                    'credit_notes': engine.credit_notes,
+                    'ledger': engine.ledger,
+                },
+                'audit_log': audit_logger.list_entries(limit=1000),
+            }
+            raw_bytes = json.dumps(backup_payload, indent=2).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Disposition', f'attachment; filename="GGL_Recon_Backup_{datetime.now().strftime("%Y%m%d")}.json"')
+            self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(raw_bytes)
         elif parsed_path == '/api/view-pdf':
             user = self._get_current_user()
             if not user:
@@ -4444,41 +4507,43 @@ class RequestHandler(BaseHTTPRequestHandler):
                 return
             snap = entry['snapshot']
             inv_no = snap['invoice_no']
-            engine.load()
-            if inv_no not in engine.invoices:
-                self._send_json(404, {'success': False, 'error': f'Invoice #{inv_no} not found.'})
-                return
+            with _mutation_lock:
+                engine.load()
+                if inv_no not in engine.invoices:
+                    self._send_json(404, {'success': False, 'error': f'Invoice #{inv_no} not found.'})
+                    return
 
-            cur_inv = engine.invoices[inv_no]
-            cur_snapshot = _snapshot_invoice_rates(cur_inv)
+                cur_inv = engine.invoices[inv_no]
+                cur_snapshot = _snapshot_invoice_rates(cur_inv)
 
-            engine.set_agreed_rates_and_surcharges(
-                inv_no,
-                rates=snap.get('rates', {}),
-                agreed_fe_rate=snap.get('agreed_fe_rate'),
-                agreed_fe=snap.get('agreed_fe'),
-                agreed_pms_rate=snap.get('agreed_pms_rate'),
-                agreed_pms=snap.get('agreed_pms'),
-            )
-            generate_reconciliation_workbook(engine, EXCEL_PATH)
-            new_inv = engine.invoices[inv_no]
-            changes = _build_invoice_rate_changes(cur_snapshot, new_inv)
+                engine.set_agreed_rates_and_surcharges(
+                    inv_no,
+                    rates=snap.get('rates', {}),
+                    agreed_fe_rate=snap.get('agreed_fe_rate'),
+                    agreed_fe=snap.get('agreed_fe'),
+                    agreed_pms_rate=snap.get('agreed_pms_rate'),
+                    agreed_pms=snap.get('agreed_pms'),
+                )
+                generate_reconciliation_workbook(engine, EXCEL_PATH)
+                new_inv = engine.invoices[inv_no]
+                changes = _build_invoice_rate_changes(cur_snapshot, new_inv)
 
-            _, synced, sync_info = _record_and_sync(
-                user, 'RATE_RESTORE', 'rates',
-                f"Invoice #{inv_no} ({new_inv.get('month_key', '')})",
-                f"Restored Invoice #{inv_no} rates from audit entry {entry.get('timestamp_ist', entry_id)}.",
-                changes=changes,
-                snapshot=cur_snapshot,
-                sync_paths=['recon_state.json'],
-                client_ip=self._get_client_ip(),
-            )
+                _, synced, sync_info = _record_and_sync(
+                    user, 'RATE_RESTORE', 'rates',
+                    f"Invoice #{inv_no} ({new_inv.get('month_key', '')})",
+                    f"Restored Invoice #{inv_no} rates from audit entry {entry.get('timestamp_ist', entry_id)}.",
+                    changes=changes,
+                    snapshot=cur_snapshot,
+                    sync_paths=['recon_state.json'],
+                    client_ip=self._get_client_ip(),
+                )
+                state_out = get_full_state_dict(user=user)
             self._send_json(200, {
                 'success': True,
                 'message': f"Restored Invoice #{inv_no} rates",
                 'cloud_synced': synced,
                 'cloud_info': sync_info,
-                'state': get_full_state_dict(user=user),
+                'state': state_out,
             })
             return
 
@@ -4486,7 +4551,6 @@ class RequestHandler(BaseHTTPRequestHandler):
             user = self._require_auth_api('edit_rates')
             if not user:
                 return
-            engine.load()
             req, err = self._read_json_body()
             if err:
                 msg, code = err
@@ -4494,64 +4558,65 @@ class RequestHandler(BaseHTTPRequestHandler):
                 return
 
             inv_no = req.get('invoice_no')
-            if not inv_no or inv_no not in engine.invoices:
-                self._send_json(404, {'success': False, 'error': f'Invoice #{inv_no} not found in database.'})
-                return
-
-            prev_inv = engine.invoices[inv_no]
-            old_snapshot = _snapshot_invoice_rates(prev_inv)
-
             rates = req.get('rates', {})
             agreed_fe_rate = req.get('agreed_fe_rate')
             agreed_fe = req.get('agreed_fe')
             agreed_pms_rate = req.get('agreed_pms_rate')
             agreed_pms = req.get('agreed_pms')
-            
-            try:
-                engine.set_agreed_rates_and_surcharges(
-                    inv_no,
-                    rates=rates,
-                    agreed_fe_rate=agreed_fe_rate,
-                    agreed_fe=agreed_fe,
-                    agreed_pms_rate=agreed_pms_rate,
-                    agreed_pms=agreed_pms
-                )
-                generate_reconciliation_workbook(engine, EXCEL_PATH)
-                new_inv = engine.invoices[inv_no]
-                changes = _build_invoice_rate_changes(old_snapshot, new_inv)
 
-                m_key = new_inv.get('month_key') or new_inv.get('invoice_date', '')[:7]
-                summary_txt = (
-                    ', '.join(f"{c['label']}: {c['old_value']} → {c['new_value']}" for c in changes[:3])
-                    if changes else f"Saved Invoice #{inv_no} ({m_key}) rates (no net change)."
-                )
-                _, synced, sync_info = _record_and_sync(
-                    user,
-                    'RATE_UPDATE',
-                    'rates',
-                    f"Invoice #{inv_no} ({m_key})",
-                    summary_txt,
-                    changes=changes,
-                    snapshot=old_snapshot if changes else None,
-                    sync_paths=['recon_state.json'],
-                    client_ip=self._get_client_ip(),
-                )
-                res = {
-                    'success': True,
-                    'cloud_synced': synced,
-                    'cloud_info': sync_info,
-                    'state': get_full_state_dict(user=user),
-                }
-            except Exception as e:
-                res = {'success': False, 'error': f'Error saving agreed rates: {str(e)}'}
+            with _mutation_lock:
+                engine.load()
+                if not inv_no or inv_no not in engine.invoices:
+                    self._send_json(404, {'success': False, 'error': f'Invoice #{inv_no} not found in database.'})
+                    return
+
+                prev_inv = engine.invoices[inv_no]
+                old_snapshot = _snapshot_invoice_rates(prev_inv)
+
+                try:
+                    engine.set_agreed_rates_and_surcharges(
+                        inv_no,
+                        rates=rates,
+                        agreed_fe_rate=agreed_fe_rate,
+                        agreed_fe=agreed_fe,
+                        agreed_pms_rate=agreed_pms_rate,
+                        agreed_pms=agreed_pms
+                    )
+                    generate_reconciliation_workbook(engine, EXCEL_PATH)
+                    new_inv = engine.invoices[inv_no]
+                    changes = _build_invoice_rate_changes(old_snapshot, new_inv)
+
+                    m_key = new_inv.get('month_key') or new_inv.get('invoice_date', '')[:7]
+                    summary_txt = (
+                        ', '.join(f"{c['label']}: {c['old_value']} → {c['new_value']}" for c in changes[:3])
+                        if changes else f"Saved Invoice #{inv_no} ({m_key}) rates (no net change)."
+                    )
+                    _, synced, sync_info = _record_and_sync(
+                        user,
+                        'RATE_UPDATE',
+                        'rates',
+                        f"Invoice #{inv_no} ({m_key})",
+                        summary_txt,
+                        changes=changes,
+                        snapshot=old_snapshot if changes else None,
+                        sync_paths=['recon_state.json'],
+                        client_ip=self._get_client_ip(),
+                    )
+                    res = {
+                        'success': True,
+                        'cloud_synced': synced,
+                        'cloud_info': sync_info,
+                        'state': get_full_state_dict(user=user),
+                    }
+                except Exception as e:
+                    res = {'success': False, 'error': f'Error saving agreed rates: {str(e)}'}
 
             self._send_json(200, res)
             
-        elif parsed_path in ['/api/upload-bill', '/api/upload-cn', '/api/upload-ledger']:
+        elif parsed_path in ['/api/upload-document', '/api/upload-bill', '/api/upload-cn', '/api/upload-ledger']:
             user = self._require_auth_api('upload_docs')
             if not user:
                 return
-            engine.load()
             file_bytes, up_err = self._parse_multipart_file()
             if up_err:
                 msg, code = up_err
@@ -4565,173 +4630,199 @@ class RequestHandler(BaseHTTPRequestHandler):
             if not file_bytes.startswith(b'%PDF'):
                 self._send_json(200, {'success': False, 'error': 'Invalid file format: Only official PDF files (file must begin with %PDF) are accepted.'})
                 return
-            
-            # 1. Byte-level hash check against existing PDF store
-            incoming_hash = hashlib.sha256(file_bytes).hexdigest()
-            for existing_file in os.listdir(PDF_STORE_DIR):
-                existing_path = os.path.join(PDF_STORE_DIR, existing_file)
-                if os.path.isfile(existing_path):
+
+            with _mutation_lock:
+                engine.load()
+                # 1. Byte-level hash check against existing PDF store
+                incoming_hash = hashlib.sha256(file_bytes).hexdigest()
+                for existing_file in os.listdir(PDF_STORE_DIR):
+                    existing_path = os.path.join(PDF_STORE_DIR, existing_file)
+                    if os.path.isfile(existing_path):
+                        try:
+                            with open(existing_path, 'rb') as ef:
+                                if hashlib.sha256(ef.read()).hexdigest() == incoming_hash:
+                                    res = {
+                                        'success': False,
+                                        'is_duplicate': True,
+                                        'error': f"Identical PDF Detected: This file matches '{existing_file}' already stored in the system. Upload declined to protect record consistency."
+                                    }
+                                    self._send_json(200, res)
+                                    return
+                        except Exception:
+                            pass
+
+                filename = f"upload_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.pdf"
+                dest_path = os.path.join(UPLOAD_DIR, filename)
+                with open(dest_path, 'wb') as f:
+                    f.write(file_bytes)
+
+                # Determine document type (auto-detect for unified /api/upload-document)
+                if parsed_path == '/api/upload-bill':
+                    doc_kind = 'bill'
+                elif parsed_path == '/api/upload-cn':
+                    doc_kind = 'cn'
+                elif parsed_path == '/api/upload-ledger':
+                    doc_kind = 'ledger'
+                else:
                     try:
-                        with open(existing_path, 'rb') as ef:
-                            if hashlib.sha256(ef.read()).hexdigest() == incoming_hash:
-                                res = {
-                                    'success': False,
-                                    'is_duplicate': True,
-                                    'error': f"Identical PDF Detected: This file matches '{existing_file}' already stored in the system. Upload declined to protect record consistency."
-                                }
-                                self._send_json(200, res)
-                                return
-                    except Exception:
-                        pass
+                        doc_kind = classify_pdf_type(dest_path)
+                    except Exception as e:
+                        if os.path.exists(dest_path): os.remove(dest_path)
+                        self._send_json(200, {'success': False, 'error': f"Failed to inspect PDF: {str(e)}"})
+                        return
 
-            filename = f"upload_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.pdf"
-            dest_path = os.path.join(UPLOAD_DIR, filename)
-            with open(dest_path, 'wb') as f:
-                f.write(file_bytes)
-                
-            if parsed_path == '/api/upload-bill':
-                try:
-                    inv = parse_invoice_pdf(dest_path)
-                except Exception as e:
+                if not doc_kind:
                     if os.path.exists(dest_path): os.remove(dest_path)
-                    res = {'success': False, 'error': f"Failed to parse invoice PDF: {str(e)}. Please check if file is damaged or password-protected."}
-                    inv = None
+                    self._send_json(200, {
+                        'success': False,
+                        'error': 'Unrecognized PDF format: Please upload an official GGL Tax Invoice, Credit Note, or Statement of Account PDF.'
+                    })
+                    return
 
-                if inv:
-                    inv_no = inv.get('invoice_no')
-                    if not inv_no:
+                res = {'success': False, 'error': 'Unable to process document.'}
+                if doc_kind == 'bill':
+                    try:
+                        inv = parse_invoice_pdf(dest_path)
+                    except Exception as e:
                         if os.path.exists(dest_path): os.remove(dest_path)
-                        res = {'success': False, 'error': 'Could not extract a valid invoice number from the uploaded PDF.'}
-                    elif inv_no in engine.invoices:
-                        if os.path.exists(dest_path): os.remove(dest_path)
-                        existing = engine.invoices[inv_no]
-                        res = {
-                            'success': False,
-                            'is_duplicate': True,
-                            'error': f"Duplicate Bill: Invoice #{inv_no} dated {existing.get('invoice_date')} (₹{existing.get('total_amount', 0):,.2f}) already exists in your records. Upload declined to protect ledger consistency."
-                        }
-                    else:
-                        engine.add_invoice(inv)
-                        generate_reconciliation_workbook(engine, EXCEL_PATH)
-                        shutil.copyfile(dest_path, os.path.join(PDF_STORE_DIR, f"{inv_no}.pdf"))
-                        up_date = datetime.now().strftime('%Y-%m-%d')
-                        inv_changes = [
-                            {'field': 'invoice_no', 'label': 'Invoice Number', 'old_value': '-', 'new_value': f"#{inv_no}"},
-                            {'field': 'invoice_date', 'label': 'Invoice Date', 'old_value': '-', 'new_value': inv.get('invoice_date', '-')},
-                            {'field': 'uploaded_on', 'label': 'Uploaded On', 'old_value': '-', 'new_value': up_date},
-                            {'field': 'total_amount', 'label': 'Total Billed Amount', 'old_value': '-', 'new_value': f"₹{inv.get('total_amount', 0):,.2f} ({inv.get('total_sqmm', 0):,.2f} sqmm)"},
-                        ]
-                        _, synced, sync_info = _record_and_sync(
-                            user, 'UPLOAD_BILL', 'uploads', f"Invoice #{inv_no} ({inv.get('month_key', '')})",
-                            f"Uploaded Invoice #{inv_no} (Invoice Date: {inv.get('invoice_date')}, Uploaded On: {up_date}, Amount: ₹{inv.get('total_amount', 0):,.2f}).",
-                            changes=inv_changes,
-                            sync_paths=['recon_state.json', f"pdf_store/{inv_no}.pdf"],
-                            client_ip=self._get_client_ip(),
-                        )
-                        res = {'success': True, 'invoice': inv, 'cloud_synced': synced}
+                        res = {'success': False, 'error': f"Failed to parse invoice PDF: {str(e)}. Please check if file is damaged or password-protected."}
+                        inv = None
 
-            elif parsed_path == '/api/upload-cn':
-                try:
-                    cn = parse_credit_note_pdf(dest_path)
-                except Exception as e:
-                    if os.path.exists(dest_path): os.remove(dest_path)
-                    res = {'success': False, 'error': f"Failed to parse credit note PDF: {str(e)}. Please check if file is damaged or password-protected."}
-                    cn = None
+                    if inv:
+                        inv_no = inv.get('invoice_no')
+                        if not inv_no:
+                            if os.path.exists(dest_path): os.remove(dest_path)
+                            res = {'success': False, 'error': 'Could not extract a valid invoice number from the uploaded PDF.'}
+                        elif inv_no in engine.invoices:
+                            if os.path.exists(dest_path): os.remove(dest_path)
+                            existing = engine.invoices[inv_no]
+                            res = {
+                                'success': False,
+                                'is_duplicate': True,
+                                'error': f"Duplicate Bill: Invoice #{inv_no} dated {existing.get('invoice_date')} (₹{existing.get('total_amount', 0):,.2f}) already exists in your records. Upload declined to protect ledger consistency."
+                            }
+                        else:
+                            engine.add_invoice(inv)
+                            generate_reconciliation_workbook(engine, EXCEL_PATH)
+                            shutil.copyfile(dest_path, os.path.join(PDF_STORE_DIR, f"{inv_no}.pdf"))
+                            up_date = datetime.now().strftime('%Y-%m-%d')
+                            inv_changes = [
+                                {'field': 'invoice_no', 'label': 'Invoice Number', 'old_value': '-', 'new_value': f"#{inv_no}"},
+                                {'field': 'invoice_date', 'label': 'Invoice Date', 'old_value': '-', 'new_value': inv.get('invoice_date', '-')},
+                                {'field': 'uploaded_on', 'label': 'Uploaded On', 'old_value': '-', 'new_value': up_date},
+                                {'field': 'total_amount', 'label': 'Total Billed Amount', 'old_value': '-', 'new_value': f"₹{inv.get('total_amount', 0):,.2f} ({inv.get('total_sqmm', 0):,.2f} sqmm)"},
+                            ]
+                            _, synced, sync_info = _record_and_sync(
+                                user, 'UPLOAD_BILL', 'uploads', f"Invoice #{inv_no} ({inv.get('month_key', '')})",
+                                f"Uploaded Invoice #{inv_no} (Invoice Date: {inv.get('invoice_date')}, Uploaded On: {up_date}, Amount: ₹{inv.get('total_amount', 0):,.2f}).",
+                                changes=inv_changes,
+                                sync_paths=['recon_state.json', f"pdf_store/{inv_no}.pdf"],
+                                client_ip=self._get_client_ip(),
+                            )
+                            res = {'success': True, 'detected_type': 'bill', 'invoice': inv, 'cloud_synced': synced}
 
-                if cn:
-                    cn_no = cn.get('cn_no')
-                    if not cn_no:
+                elif doc_kind == 'cn':
+                    try:
+                        cn = parse_credit_note_pdf(dest_path)
+                    except Exception as e:
                         if os.path.exists(dest_path): os.remove(dest_path)
-                        res = {'success': False, 'error': 'Could not extract a valid credit note number from the uploaded PDF.'}
-                    elif cn_no in engine.credit_notes:
-                        if os.path.exists(dest_path): os.remove(dest_path)
-                        existing = engine.credit_notes[cn_no]
-                        res = {
-                            'success': False,
-                            'is_duplicate': True,
-                            'error': f"Duplicate Credit Note: CN #{cn_no} dated {existing.get('cn_date')} (₹{existing.get('total_amount', 0):,.2f}) already exists in your records. Upload declined to prevent duplicate credit entries."
-                        }
-                    else:
-                        engine.add_credit_note(cn)
-                        generate_reconciliation_workbook(engine, EXCEL_PATH)
-                        shutil.copyfile(dest_path, os.path.join(PDF_STORE_DIR, f"{cn_no}.pdf"))
-                        up_date = datetime.now().strftime('%Y-%m-%d')
-                        cn_changes = [
-                            {'field': 'cn_no', 'label': 'Credit Note Number', 'old_value': '-', 'new_value': f"#{cn_no}"},
-                            {'field': 'cn_date', 'label': 'CN Date', 'old_value': '-', 'new_value': cn.get('cn_date', '-')},
-                            {'field': 'uploaded_on', 'label': 'Uploaded On', 'old_value': '-', 'new_value': up_date},
-                            {'field': 'cn_type', 'label': 'Type / Ref Invoice', 'old_value': '-', 'new_value': f"{cn.get('cn_type', '-')} / {cn.get('ref_invoice') or cn.get('target_month') or '-'}"},
-                            {'field': 'total_amount', 'label': 'Credit Amount', 'old_value': '-', 'new_value': f"₹{cn.get('total_amount', 0):,.2f}"},
-                        ]
-                        _, synced, sync_info = _record_and_sync(
-                            user, 'UPLOAD_CN', 'uploads', f"CN #{cn_no} ({cn.get('cn_type', '')})",
-                            f"Uploaded Credit Note #{cn_no} (CN Date: {cn.get('cn_date')}, Uploaded On: {up_date}, Amount: ₹{cn.get('total_amount', 0):,.2f}).",
-                            changes=cn_changes,
-                            sync_paths=['recon_state.json', f"pdf_store/{cn_no}.pdf"],
-                            client_ip=self._get_client_ip(),
-                        )
-                        res = {'success': True, 'credit_note': cn, 'cloud_synced': synced}
+                        res = {'success': False, 'error': f"Failed to parse credit note PDF: {str(e)}. Please check if file is damaged or password-protected."}
+                        cn = None
 
-            else: # /api/upload-ledger
-                try:
-                    ledger_data = parse_ledger_pdf(dest_path)
-                except Exception as e:
-                    if os.path.exists(dest_path): os.remove(dest_path)
-                    res = {'success': False, 'error': f"Failed to parse ledger statement PDF: {str(e)}. Please check if file is damaged or password-protected."}
-                    ledger_data = None
+                    if cn:
+                        cn_no = cn.get('cn_no')
+                        if not cn_no:
+                            if os.path.exists(dest_path): os.remove(dest_path)
+                            res = {'success': False, 'error': 'Could not extract a valid credit note number from the uploaded PDF.'}
+                        elif cn_no in engine.credit_notes:
+                            if os.path.exists(dest_path): os.remove(dest_path)
+                            existing = engine.credit_notes[cn_no]
+                            res = {
+                                'success': False,
+                                'is_duplicate': True,
+                                'error': f"Duplicate Credit Note: CN #{cn_no} dated {existing.get('cn_date')} (₹{existing.get('total_amount', 0):,.2f}) already exists in your records. Upload declined to prevent duplicate credit entries."
+                            }
+                        else:
+                            engine.add_credit_note(cn)
+                            generate_reconciliation_workbook(engine, EXCEL_PATH)
+                            shutil.copyfile(dest_path, os.path.join(PDF_STORE_DIR, f"{cn_no}.pdf"))
+                            up_date = datetime.now().strftime('%Y-%m-%d')
+                            cn_changes = [
+                                {'field': 'cn_no', 'label': 'Credit Note Number', 'old_value': '-', 'new_value': f"#{cn_no}"},
+                                {'field': 'cn_date', 'label': 'CN Date', 'old_value': '-', 'new_value': cn.get('cn_date', '-')},
+                                {'field': 'uploaded_on', 'label': 'Uploaded On', 'old_value': '-', 'new_value': up_date},
+                                {'field': 'cn_type', 'label': 'Type / Ref Invoice', 'old_value': '-', 'new_value': f"{cn.get('cn_type', '-')} / {cn.get('ref_invoice') or cn.get('target_month') or '-'}"},
+                                {'field': 'total_amount', 'label': 'Credit Amount', 'old_value': '-', 'new_value': f"₹{cn.get('total_amount', 0):,.2f}"},
+                            ]
+                            _, synced, sync_info = _record_and_sync(
+                                user, 'UPLOAD_CN', 'uploads', f"CN #{cn_no} ({cn.get('cn_type', '')})",
+                                f"Uploaded Credit Note #{cn_no} (CN Date: {cn.get('cn_date')}, Uploaded On: {up_date}, Amount: ₹{cn.get('total_amount', 0):,.2f}).",
+                                changes=cn_changes,
+                                sync_paths=['recon_state.json', f"pdf_store/{cn_no}.pdf"],
+                                client_ip=self._get_client_ip(),
+                            )
+                            res = {'success': True, 'detected_type': 'cn', 'credit_note': cn, 'cloud_synced': synced}
 
-                if ledger_data:
-                    existing_entries = engine.ledger.get('entries', []) if engine.ledger else []
-                    new_entries = ledger_data.get('entries', [])
-                    
-                    if not new_entries:
+                else: # ledger
+                    try:
+                        ledger_data = parse_ledger_pdf(dest_path)
+                    except Exception as e:
                         if os.path.exists(dest_path): os.remove(dest_path)
-                        res = {'success': False, 'error': 'Could not extract valid ledger transactions from the uploaded PDF.'}
-                    elif existing_entries and existing_entries == new_entries:
-                        if os.path.exists(dest_path): os.remove(dest_path)
-                        last_dt = existing_entries[-1].get('date', '')
-                        res = {
-                            'success': False,
-                            'is_duplicate': True,
-                            'error': f"Identical Statement: This statement already contains all {len(existing_entries)} transactions up to {last_dt} (Closing Balance: ₹{engine.ledger.get('closing_balance', 0):,.2f}). No new entries found."
-                        }
-                    elif existing_entries and len(new_entries) < len(existing_entries) and all(e in existing_entries for e in new_entries):
-                        if os.path.exists(dest_path): os.remove(dest_path)
-                        last_dt = existing_entries[-1].get('date', '')
-                        res = {
-                            'success': False,
-                            'is_duplicate': True,
-                            'error': f"Older Statement Detected: The uploaded statement only has {len(new_entries)} transactions, while your active ledger already has {len(existing_entries)} transactions up to {last_dt}. Upload declined to prevent rolling back newer records."
-                        }
-                    else:
-                        prev_cnt = len(existing_entries)
-                        prev_cb = engine.ledger.get('closing_balance', 0.0) if engine.ledger else 0.0
-                        diff_count = max(0, len(new_entries) - prev_cnt)
-                        engine.set_ledger(ledger_data)
-                        generate_reconciliation_workbook(engine, EXCEL_PATH)
-                        shutil.copyfile(dest_path, os.path.join(PDF_STORE_DIR, "GGL_LEDGER_26_27.pdf"))
-                        history_name = f"GGL_LEDGER_26_27_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
-                        shutil.copyfile(dest_path, os.path.join(PDF_STORE_DIR, history_name))
+                        res = {'success': False, 'error': f"Failed to parse ledger statement PDF: {str(e)}. Please check if file is damaged or password-protected."}
+                        ledger_data = None
+
+                    if ledger_data:
+                        existing_entries = engine.ledger.get('entries', []) if engine.ledger else []
+                        new_entries = ledger_data.get('entries', [])
                         
-                        cb = ledger_data.get('closing_balance', 0.0)
-                        cb_str = f"-₹{abs(cb):,.2f} Cr" if cb < 0 else f"₹{cb:,.2f} Dr"
-                        prev_cb_str = f"-₹{abs(prev_cb):,.2f} Cr" if prev_cb < 0 else f"₹{prev_cb:,.2f} Dr"
-                        up_date = datetime.now().strftime('%Y-%m-%d')
-                        msg = f"GGL Statement updated successfully! {diff_count} new transaction(s) incorporated. Updated closing balance: {cb_str}" if diff_count > 0 else f"GGL Statement of Account updated successfully with {len(new_entries)} transactions."
-                        led_changes = [
-                            {'field': 'uploaded_on', 'label': 'Uploaded On', 'old_value': '-', 'new_value': up_date},
-                            {'field': 'tx_count', 'label': 'Ledger Transactions', 'old_value': str(prev_cnt), 'new_value': str(len(new_entries))},
-                            {'field': 'closing_balance', 'label': 'Closing Balance', 'old_value': prev_cb_str, 'new_value': cb_str},
-                        ]
-                        _, synced, sync_info = _record_and_sync(
-                            user, 'UPLOAD_LEDGER', 'uploads', 'GGL Official Statement (FY 26-27)',
-                            msg,
-                            changes=led_changes,
-                            sync_paths=['recon_state.json', 'pdf_store/GGL_LEDGER_26_27.pdf', f"pdf_store/{history_name}"],
-                            client_ip=self._get_client_ip(),
-                        )
-                        res = {'success': True, 'ledger': ledger_data, 'message': msg, 'cloud_synced': synced}
-                    
+                        if not new_entries:
+                            if os.path.exists(dest_path): os.remove(dest_path)
+                            res = {'success': False, 'error': 'Could not extract valid ledger transactions from the uploaded PDF.'}
+                        elif existing_entries and existing_entries == new_entries:
+                            if os.path.exists(dest_path): os.remove(dest_path)
+                            last_dt = existing_entries[-1].get('date', '')
+                            res = {
+                                'success': False,
+                                'is_duplicate': True,
+                                'error': f"Identical Statement: This statement already contains all {len(existing_entries)} transactions up to {last_dt} (Closing Balance: ₹{engine.ledger.get('closing_balance', 0):,.2f}). No new entries found."
+                            }
+                        elif existing_entries and len(new_entries) < len(existing_entries) and all(e in existing_entries for e in new_entries):
+                            if os.path.exists(dest_path): os.remove(dest_path)
+                            last_dt = existing_entries[-1].get('date', '')
+                            res = {
+                                'success': False,
+                                'is_duplicate': True,
+                                'error': f"Older Statement Detected: The uploaded statement only has {len(new_entries)} transactions, while your active ledger already has {len(existing_entries)} transactions up to {last_dt}. Upload declined to prevent rolling back newer records."
+                            }
+                        else:
+                            prev_cnt = len(existing_entries)
+                            prev_cb = engine.ledger.get('closing_balance', 0.0) if engine.ledger else 0.0
+                            diff_count = max(0, len(new_entries) - prev_cnt)
+                            engine.set_ledger(ledger_data)
+                            generate_reconciliation_workbook(engine, EXCEL_PATH)
+                            shutil.copyfile(dest_path, os.path.join(PDF_STORE_DIR, "GGL_LEDGER_26_27.pdf"))
+                            history_name = f"GGL_LEDGER_26_27_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+                            shutil.copyfile(dest_path, os.path.join(PDF_STORE_DIR, history_name))
+                            
+                            cb = ledger_data.get('closing_balance', 0.0)
+                            cb_str = f"-₹{abs(cb):,.2f} Cr" if cb < 0 else f"₹{cb:,.2f} Dr"
+                            prev_cb_str = f"-₹{abs(prev_cb):,.2f} Cr" if prev_cb < 0 else f"₹{prev_cb:,.2f} Dr"
+                            up_date = datetime.now().strftime('%Y-%m-%d')
+                            msg = f"GGL Statement updated successfully! {diff_count} new transaction(s) incorporated. Updated closing balance: {cb_str}" if diff_count > 0 else f"GGL Statement of Account updated successfully with {len(new_entries)} transactions."
+                            led_changes = [
+                                {'field': 'uploaded_on', 'label': 'Uploaded On', 'old_value': '-', 'new_value': up_date},
+                                {'field': 'tx_count', 'label': 'Ledger Transactions', 'old_value': str(prev_cnt), 'new_value': str(len(new_entries))},
+                                {'field': 'closing_balance', 'label': 'Closing Balance', 'old_value': prev_cb_str, 'new_value': cb_str},
+                            ]
+                            _, synced, sync_info = _record_and_sync(
+                                user, 'UPLOAD_LEDGER', 'uploads', 'GGL Official Statement (FY 26-27)',
+                                msg,
+                                changes=led_changes,
+                                sync_paths=['recon_state.json', 'pdf_store/GGL_LEDGER_26_27.pdf', f"pdf_store/{history_name}"],
+                                client_ip=self._get_client_ip(),
+                            )
+                            res = {'success': True, 'detected_type': 'ledger', 'ledger': ledger_data, 'message': msg, 'cloud_synced': synced}
+
             self._send_json(200, res)
         else:
             self._send_json(404, {'success': False, 'error': 'Unknown API endpoint'})

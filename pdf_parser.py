@@ -242,12 +242,26 @@ def parse_credit_note_pdf(pdf_path):
 
     earned_period = ''
     for text in search_texts:
-        if 'JAN-MAR' in text or 'JAN-MAR26' in text:
+        if 'JAN-MAR27' in text or 'JANTOMAR27' in text or 'Q4' in text:
+            earned_period = '2026-Q4'; break
+        elif 'JAN-MAR' in text or 'JAN-MAR26' in text:
             earned_period = 'FY25-26-Q4'; break
-        elif 'APR-JUN' in text or 'APRTOJUN' in text:
+        elif 'APR-JUN' in text or 'APRTOJUN' in text or 'Q1' in text:
             earned_period = '2026-Q1'; break
-        elif 'JULTOSEP' in text or 'JUL-SEP' in text or 'JUL TO SEP' in text:
+        elif 'JULTOSEP' in text or 'JUL-SEP' in text or 'JUL TO SEP' in text or 'Q2' in text:
             earned_period = '2026-Q2'; break
+        elif 'OCT-DEC' in text or 'OCTTODEC' in text or 'OCT TO DEC' in text or 'Q3' in text:
+            earned_period = '2026-Q3'; break
+        elif any(k in text for k in ['MAR27', 'MAR 27', 'MAR-2027', 'MARCH 27', 'MARCH-2027']):
+            earned_period = '2027-03'; break
+        elif any(k in text for k in ['FEB27', 'FEB 27', 'FEB-2027', 'FEBRUARY 27', 'FEBRUARY-2027']):
+            earned_period = '2027-02'; break
+        elif any(k in text for k in ['JAN27', 'JAN 27', 'JAN-2027', 'JANUARY 27', 'JANUARY-2027']):
+            earned_period = '2027-01'; break
+        elif any(k in text for k in ['DEC26', 'DEC 26', 'DEC-2026', 'DECEMBER 26', 'DECEMBER-2026']):
+            earned_period = '2026-12'; break
+        elif any(k in text for k in ['NOV26', 'NOV 26', 'NOV-2026', 'NOVEMBER 26', 'NOVEMBER-2026']):
+            earned_period = '2026-11'; break
         elif any(k in text for k in ['OCT26', 'OCT 26', 'OCT-2026', 'OCTOBER 26', 'OCTOBER-2026']):
             earned_period = '2026-10'; break
         elif any(k in text for k in ['SEP26', 'SEP 26', 'SEP-2026', 'SEPT 26', 'SEPT-2026']):
@@ -367,6 +381,44 @@ def parse_ledger_pdf(pdf_path):
         'entries': entries,
         'source_file': os.path.basename(pdf_path)
     }
+
+def classify_pdf_type(pdf_path):
+    """
+    Auto-detect whether an uploaded GGL PDF is:
+      - 'ledger' (GGL Official Statement of Account)
+      - 'bill'   (GGL Tax Invoice / Dispatch Bill)
+      - 'cn'     (GGL Credit Note)
+      - None     (Unrecognized PDF)
+    Checked in strict priority order: Ledger -> Invoice -> Credit Note.
+    """
+    reader = pypdf.PdfReader(pdf_path)
+    full_text = '\n'.join([p.extract_text() or '' for p in reader.pages])
+    upper_text = full_text.upper()
+
+    is_ledger = bool(re.search(r'^\s*\d{2}-\d{2}-\d{4}\s+(CNT|INV|PAY)\s+', full_text, re.M)) or (
+        'CLOSING BALANCE:' in upper_text and 'OPENING BALANCE' in upper_text
+    )
+    if is_ledger:
+        return 'ledger'
+
+    is_bill = (
+        'TAX INVOICE' in upper_text
+        and 'INVOICE DATE' in upper_text
+        and ('FUEL AND ENERGY' in upper_text or 'INVOICE SUBTOTAL' in upper_text)
+    )
+    if is_bill:
+        return 'bill'
+
+    is_cn = (
+        'CREDIT NOTE' in upper_text
+        or bool(re.search(r'(?:Invoice no\s+Invoice date|CN No\.\s+CN Date)\s*\n\s*\d{10,14}', full_text))
+        or ('DESCRIPTION' in upper_text and ('RATE DIFF' in upper_text or 'CASH DISCOUNT' in upper_text or 'PRECIOUS METAL' in upper_text))
+    )
+    if is_cn:
+        return 'cn'
+
+    return None
+
 
 def scan_all_data(root_dir):
     """Scans all monthly folders for bills and credit notes."""
