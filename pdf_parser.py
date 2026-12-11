@@ -55,19 +55,19 @@ def parse_invoice_pdf(pdf_path):
     lr_no = lr_m.group(1).strip() if lr_m else ''
     
     # Surcharges
-    fe_m = re.search(r'FUEL AND ENERGY SURCHARGE.*?([\d,]+)\s*$', full_text, re.MULTILINE)
-    pms_m = re.search(r'PRECIOUS METAL SURCHARGE.*?([\d,]+)\s*$', full_text, re.MULTILINE)
-    ins_m = re.search(r'DOMESTIC INSURANCE CHARGES.*?([\d,]+)\s*$', full_text, re.MULTILINE)
-    tot_m = re.search(r'Totals.*?([\d,]+)\s*$', full_text, re.MULTILINE)
+    fe_m = re.search(r'FUEL AND ENERGY SURCHARGE.*?([\d,]+(?:\.\d+)?)\s*$', full_text, re.MULTILINE)
+    pms_m = re.search(r'PRECIOUS METAL SURCHARGE.*?([\d,]+(?:\.\d+)?)\s*$', full_text, re.MULTILINE)
+    ins_m = re.search(r'DOMESTIC INSURANCE CHARGES.*?([\d,]+(?:\.\d+)?)\s*$', full_text, re.MULTILINE)
+    tot_m = re.search(r'Totals.*?([\d,]+(?:\.\d+)?)\s*$', full_text, re.MULTILINE)
     
     fe = float(fe_m.group(1).replace(',', '')) if fe_m else 0.0
     pms = float(pms_m.group(1).replace(',', '')) if pms_m else 0.0
     ins = float(ins_m.group(1).replace(',', '')) if ins_m else 0.0
     
     # Subtotal and GST
-    subtot_m = re.search(r'Invoice Subtotal\s+([\d,]+)', full_text)
-    cgst_m = re.search(r'CGST@9%\s+([\d,]+)', full_text)
-    sgst_m = re.search(r'SGST@9%\s+([\d,]+)', full_text)
+    subtot_m = re.search(r'Invoice Subtotal\s+([\d,]+(?:\.\d+)?)', full_text)
+    cgst_m = re.search(r'CGST@9%\s+([\d,]+(?:\.\d+)?)', full_text)
+    sgst_m = re.search(r'SGST@9%\s+([\d,]+(?:\.\d+)?)', full_text)
     
     subtotal = float(subtot_m.group(1).replace(',', '')) if subtot_m else 0.0
     cgst = float(cgst_m.group(1).replace(',', '')) if cgst_m else 0.0
@@ -182,7 +182,7 @@ def parse_credit_note_pdf(pdf_path):
     cn_date = normalize_date(cn_date_raw)
     
     # 2. Total
-    tot_m = re.search(r'Total\s*:\s*([\d,]+)', full_text)
+    tot_m = re.search(r'Total\s*:\s*([\d,]+(?:\.\d+)?)', full_text)
     total_amount = float(tot_m.group(1).replace(',', '')) if tot_m else 0.0
     
     # 3. Description & Basic Amount

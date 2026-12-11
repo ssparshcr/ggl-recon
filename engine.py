@@ -218,6 +218,7 @@ class ReconEngine:
             inv_dict['cd_eligible'] = round(inv_dict['total_amount'] * 0.03, 2)
             
         self.invoices[inv_no] = inv_dict
+        self._resolve_credit_notes()
         self.calculate_invoice(inv_no)
         self.save()
         return inv_no
@@ -439,6 +440,9 @@ class ReconEngine:
     def add_credit_note(self, cn_dict):
         cn_no = cn_dict['cn_no']
         self.credit_notes[cn_no] = cn_dict
+        self._resolve_credit_notes()
+        for k in list(self.invoices.keys()):
+            self.calculate_invoice(k)
         self.save()
         return cn_no
 
