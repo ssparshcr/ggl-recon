@@ -1987,6 +1987,34 @@ HTML_CONTENT = """<!DOCTYPE html>
         </div>
       </div>
 
+      <!-- Unlisted Newer Documents Alert Box (Uploaded after current statement) -->
+      <div id="ledger-unlisted-alert" style="display:none; padding:16px 20px; background:rgba(59,130,246,0.08); border-bottom:1px solid rgba(59,130,246,0.3);">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+          <div style="font-size:13.5px; font-weight:800; color:var(--accent); display:flex; align-items:center; gap:8px;">
+            <span>🆕</span> <span id="ledger-unlisted-title">Latest GGL Statement Missing for Newly Uploaded Documents</span>
+          </div>
+          <span class="badge badge-warning" id="ledger-unlisted-count" style="font-size:11px; border:1px solid var(--warning);">0 Latest Ledger Missing</span>
+        </div>
+        <p style="font-size:12px; color:var(--text); line-height:1.4; margin-bottom:12px;">
+          The following Tax Invoice(s) and/or Credit Note(s) have been uploaded and calculated in your dashboard, but do not appear in the currently uploaded GGL Statement yet. Please upload the latest GGL Statement PDF when available.
+        </p>
+        <div class="table-container" style="border:1px solid var(--border); border-radius:8px; background:var(--card-bg); max-height:240px; overflow-y:auto;">
+          <table style="min-width:740px; font-size:11.5px;">
+            <thead>
+              <tr>
+                <th>Document Date</th>
+                <th class="center">Doc Type</th>
+                <th>Document No.</th>
+                <th class="num">Amount (₹)</th>
+                <th>Month / Details</th>
+                <th class="center">Statement Status</th>
+              </tr>
+            </thead>
+            <tbody id="ledger-unlisted-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
       <!-- 100% Cross-Audited Banner -->
       <div id="ledger-all-matched-banner" style="padding:14px 22px; background:var(--success-bg); border-bottom:1px solid var(--success-border); display:flex; align-items:center; gap:10px;">
         <span style="font-size:18px;">✅</span>
@@ -2670,6 +2698,8 @@ HTML_CONTENT = """<!DOCTYPE html>
         const missingCns = audit.missing_cns || [];
         const totalLedgerCns = audit.total_ledger_cns || 0;
         const matchedCns = audit.matched_cns || 0;
+        const unlistedInvs = audit.unlisted_invs || [];
+        const unlistedCns = audit.unlisted_cns || [];
         const closingBal = (audit.closing_balance !== undefined) ? audit.closing_balance : (appState.ledger ? appState.ledger.closing_balance : 0);
         const closingBalText = (closingBal < 0 ? `-₹${Math.abs(closingBal).toLocaleString('en-IN', {minimumFractionDigits:2})} Cr` : `₹${Number(closingBal).toLocaleString('en-IN', {minimumFractionDigits:2})} Dr`);
 
@@ -2698,6 +2728,10 @@ HTML_CONTENT = """<!DOCTYPE html>
           totalCnsEl.innerHTML = `<span style="color:${missingCns.length > 0 ? 'var(--danger)' : 'var(--success)'}">${matchedCns} / ${totalLedgerCns}</span>`;
         }
 
+        const unlistedParts = [];
+        if (unlistedInvs.length > 0) unlistedParts.push(`${unlistedInvs.length} Invoice(s): ${unlistedInvs.map(u => '#' + escHtml(u.doc_no)).join(', ')}`);
+        if (unlistedCns.length > 0) unlistedParts.push(`${unlistedCns.length} Credit Note(s): ${unlistedCns.map(u => '#' + escHtml(u.doc_no)).join(', ')}`);
+
         if (missingInvs.length > 0 || missingCns.length > 0) {
           if (bannerEl) {
             bannerEl.style.borderLeftColor = 'var(--danger)';
@@ -2717,7 +2751,20 @@ HTML_CONTENT = """<!DOCTYPE html>
             const cnList = missingCns.map(m => `#${escHtml(m.doc_no)} (${fmt(m.cr)})`).join(', ');
             detailParts.push(`<strong>Credit Notes (${missingCns.length}):</strong> ${cnList}`);
           }
-          if (subtextEl) subtextEl.innerHTML = `Your uploaded GGL Statement has pending PDFs not yet uploaded to the database — ${detailParts.join(' &nbsp;|&nbsp; ')}. Please upload these PDFs.`;
+          const extraUnlistedHtml = unlistedParts.length > 0
+            ? ` &nbsp;|&nbsp; <span style="color:var(--warning); font-weight:700;">Latest Ledger Missing for: ${unlistedParts.join('; ')}</span>`
+            : '';
+          if (subtextEl) subtextEl.innerHTML = `Your uploaded GGL Statement has pending PDFs not yet uploaded to the database — ${detailParts.join(' &nbsp;|&nbsp; ')}. Please upload these PDFs.${extraUnlistedHtml}`;
+        } else if (unlistedInvs.length > 0 || unlistedCns.length > 0) {
+          if (bannerEl) {
+            bannerEl.style.borderLeftColor = 'var(--warning)';
+            bannerEl.style.background = 'linear-gradient(180deg, var(--card-bg), var(--warning-bg))';
+          }
+          const uTitleParts = [];
+          if (unlistedInvs.length > 0) uTitleParts.push(`${unlistedInvs.length} Invoice(s)`);
+          if (unlistedCns.length > 0) uTitleParts.push(`${unlistedCns.length} Credit Note(s)`);
+          if (headlineEl) headlineEl.innerHTML = `<span style="color:var(--warning)">⏳ LATEST LEDGER MISSING: ${uTitleParts.join(' &amp; ')} Uploaded After Current Statement</span>`;
+          if (subtextEl) subtextEl.innerHTML = `Calculated &amp; saved in dashboard, but not in the current GGL Statement yet — <strong>${unlistedParts.join(' &nbsp;|&nbsp; ')}</strong>. Please upload the latest GGL Statement PDF when available.`;
         } else {
           if (bannerEl) {
             bannerEl.style.borderLeftColor = 'var(--success)';
@@ -2732,6 +2779,9 @@ HTML_CONTENT = """<!DOCTYPE html>
 
       // 2. Bill-wise Dispatches & Line Items
       try {
+        const auditForInvTab = appState.audit || {};
+        const unlistedInvSet = new Set((auditForInvTab.unlisted_invs || []).map(u => String(u.doc_no)));
+        const unlistedCnSet = new Set((auditForInvTab.unlisted_cns || []).map(u => String(u.doc_no)));
         let sortedInvs = Object.values(appState.invoices || {}).sort((a,b) => (b.invoice_date || '').localeCompare(a.invoice_date || ''));
         let quickBtns = '';
         if (canEdit) {
@@ -2759,13 +2809,18 @@ HTML_CONTENT = """<!DOCTYPE html>
           let matchedCNsHtml = matchedCNsList.map(c => {
             let isFe = c.cn_type === 'FE_ADJ' || (c.desc || '').includes('F&E') || (c.desc || '').includes('EDIFF');
             let isPms = c.cn_type === 'PMS_RET' || (c.desc || '').includes('PMS');
+            let cnLink = '';
             if (isFe) {
-              return pdfLink(c.cn_no, `⛽ F&E: #${c.cn_no} (${fmt(c.total_amount)})`, 'pdf-pill-fe');
+              cnLink = pdfLink(c.cn_no, `⛽ F&E: #${c.cn_no} (${fmt(c.total_amount)})`, 'pdf-pill-fe');
             } else if (isPms) {
-              return pdfLink(c.cn_no, `🥈 PMS: #${c.cn_no} (${fmt(c.total_amount)})`, 'pdf-pill-pms');
+              cnLink = pdfLink(c.cn_no, `🥈 PMS: #${c.cn_no} (${fmt(c.total_amount)})`, 'pdf-pill-pms');
             } else {
-              return pdfLink(c.cn_no, `#${c.cn_no} (${fmt(c.total_amount)})`, 'pdf-pill-cn');
+              cnLink = pdfLink(c.cn_no, `#${c.cn_no} (${fmt(c.total_amount)})`, 'pdf-pill-cn');
             }
+            const cnLedgerMiss = unlistedCnSet.has(String(c.cn_no))
+              ? ' <span class="badge badge-warning" style="font-size:9px; border:1px solid var(--warning);">Latest Ledger Missing</span>'
+              : '';
+            return cnLink + cnLedgerMiss;
           }).join(' ') || '-';
           
           let itemTypes = (inv.items || []).map(i => `${i.mm}mm ${i.item_type}`).filter((v,i,a)=>a.indexOf(v)===i).join(', ');
@@ -2808,6 +2863,7 @@ HTML_CONTENT = """<!DOCTYPE html>
             <td>${inv.invoice_date}</td>
             <td>
               ${pdfLink(inv.invoice_no, inv.invoice_no)}
+              ${unlistedInvSet.has(String(inv.invoice_no)) ? '<span class="badge badge-warning" style="font-size:9.5px; margin-left:4px; border:1px solid var(--warning);">Latest Ledger Missing</span>' : ''}
               ${canEdit ? `<a href="javascript:void(0)" onclick="openRateModal('${inv.invoice_no}')" class="inv-link mono bold" style="margin-left:4px; font-size:12px;" title="Edit Discussed Rates & Surcharges">✏️</a>` : ''}
             </td>
             <td class="center">
@@ -2964,25 +3020,33 @@ HTML_CONTENT = """<!DOCTYPE html>
         const totalLedgerInvs = audit.total_ledger_invs || 0;
         const missingCns = audit.missing_cns || [];
         const totalLedgerCns = audit.total_ledger_cns || 0;
+        const unlistedInvs = audit.unlisted_invs || [];
+        const unlistedCns = audit.unlisted_cns || [];
         const closingBal = (audit.closing_balance !== undefined) ? audit.closing_balance : (appState.ledger ? appState.ledger.closing_balance : 0);
         const closingBalText = (closingBal < 0 ? `-₹${Math.abs(closingBal).toLocaleString('en-IN', {minimumFractionDigits:2})} Cr` : `₹${Number(closingBal).toLocaleString('en-IN', {minimumFractionDigits:2})} Dr`);
 
         // Missing Documents (Invoices + CNs) alert box in Tab 5
         const missingBox = document.getElementById('ledger-missing-alert');
+        const unlistedBox = document.getElementById('ledger-unlisted-alert');
         const matchedBox = document.getElementById('ledger-all-matched-banner');
         const missingTbody = document.getElementById('ledger-missing-tbody');
+        const unlistedTbody = document.getElementById('ledger-unlisted-tbody');
         const missingCountEl = document.getElementById('ledger-missing-count');
         const missingTitleEl = document.getElementById('ledger-missing-title');
+        const unlistedCountEl = document.getElementById('ledger-unlisted-count');
         const matchedMsgEl = document.getElementById('ledger-matched-msg');
 
         const missingDocs = [
           ...missingInvs.map(m => ({ ...m, _kind: 'INV', _amt: m.dr || 0 })),
           ...missingCns.map(m => ({ ...m, _kind: 'CNT', _amt: m.cr || 0 }))
         ];
+        const unlistedDocs = [
+          ...unlistedInvs.map(u => ({ ...u, _kind: 'INV' })),
+          ...unlistedCns.map(u => ({ ...u, _kind: 'CNT' }))
+        ].sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
 
         if (missingDocs.length > 0) {
           if (missingBox) missingBox.style.display = 'block';
-          if (matchedBox) matchedBox.style.display = 'none';
           const countBreakdown = [];
           if (missingInvs.length > 0) countBreakdown.push(`${missingInvs.length} Inv`);
           if (missingCns.length > 0) countBreakdown.push(`${missingCns.length} CN`);
@@ -3012,8 +3076,43 @@ HTML_CONTENT = """<!DOCTYPE html>
           if (missingTbody) missingTbody.innerHTML = misRows;
         } else {
           if (missingBox) missingBox.style.display = 'none';
+        }
+
+        if (unlistedDocs.length > 0) {
+          if (unlistedBox) unlistedBox.style.display = 'block';
+          const uBreakdown = [];
+          if (unlistedInvs.length > 0) uBreakdown.push(`${unlistedInvs.length} Inv`);
+          if (unlistedCns.length > 0) uBreakdown.push(`${unlistedCns.length} CN`);
+          if (unlistedCountEl) unlistedCountEl.textContent = `${unlistedDocs.length} Latest Ledger Missing (${uBreakdown.join(', ')})`;
+          let unlRows = '';
+          unlistedDocs.forEach(u => {
+            const isInv = u._kind === 'INV';
+            const typeBadge = isInv
+              ? '<span class="badge" style="background:rgba(59,130,246,0.16); color:var(--accent); border:1px solid rgba(59,130,246,0.35);">TAX INVOICE</span>'
+              : '<span class="badge badge-info">CREDIT NOTE</span>';
+            const docBadge = pdfLink(u.doc_no, u.doc_no, isInv ? '' : 'pdf-pill-cn');
+            const detailText = isInv
+              ? `${escHtml(u.month_key || '-')} • ${u.has_rates ? 'Rated & Calculated' : 'Billed Uploaded'}`
+              : `${escHtml(u.cn_type || 'CN')} • ${escHtml(u.target_month || '-')}`;
+            unlRows += `<tr>
+              <td>${escHtml(u.date)}</td>
+              <td class="center">${typeBadge}</td>
+              <td class="bold mono">${docBadge} <span class="badge badge-warning" style="font-size:10px; margin-left:4px; border:1px solid var(--warning);">Latest Ledger Missing</span></td>
+              <td class="num bold">${fmt(u.amount)}</td>
+              <td>${detailText}</td>
+              <td class="center"><span class="badge badge-warning" style="border:1px solid var(--warning);">Upload Latest Statement</span></td>
+            </tr>`;
+          });
+          if (unlistedTbody) unlistedTbody.innerHTML = unlRows;
+        } else {
+          if (unlistedBox) unlistedBox.style.display = 'none';
+        }
+
+        if (missingDocs.length === 0 && unlistedDocs.length === 0) {
           if (matchedBox) matchedBox.style.display = 'flex';
           if (matchedMsgEl) matchedMsgEl.textContent = `100% Cross-Audited: All ${totalLedgerInvs} Invoices & ${totalLedgerCns} Credit Notes in GGL's Official Statement are present and verified in your database.`;
+        } else {
+          if (matchedBox) matchedBox.style.display = 'none';
         }
 
         const ledgerEntries = (appState.ledger && appState.ledger.entries) ? appState.ledger.entries : [];
@@ -3041,6 +3140,27 @@ HTML_CONTENT = """<!DOCTYPE html>
             <td>${l.remarks}</td>
           </tr>`;
         });
+        if (unlistedDocs.length > 0) {
+          legTbody += `<tr style="background:var(--warning-bg);">
+            <td colspan="7" class="bold" style="font-size:11.5px; color:var(--warning);">⏳ UPLOADED DOCUMENTS NOT YET IN THIS STATEMENT (LATEST LEDGER MISSING):</td>
+          </tr>`;
+          unlistedDocs.forEach(u => {
+            const isInv = u._kind === 'INV';
+            const docBadge = pdfLink(u.doc_no, u.doc_no, isInv ? '' : 'pdf-pill-cn');
+            const dtDisp = (u.date && /^\d{4}-\d{2}-\d{2}$/.test(u.date))
+              ? `${u.date.slice(8,10)}-${u.date.slice(5,7)}-${u.date.slice(0,4)}`
+              : (u.date || '-');
+            legTbody += `<tr style="background:rgba(245,158,11,0.06);">
+              <td class="center">${escHtml(dtDisp)}</td>
+              <td class="center"><span class="badge" style="background:var(--surface);">${u._kind}</span></td>
+              <td class="bold mono">${docBadge} <span class="badge badge-warning" style="font-size:10px; margin-left:6px; border:1px solid var(--warning); padding:2px 7px;">Latest Ledger Missing</span></td>
+              <td class="num">${isInv ? fmt(u.amount) : '-'}</td>
+              <td class="num">${!isInv ? fmt(u.amount) : '-'}</td>
+              <td class="num" style="color:var(--text-muted);">-</td>
+              <td style="color:var(--warning); font-size:11.5px;">Calculated in dashboard — upload latest GGL Statement PDF to reconcile</td>
+            </tr>`;
+          });
+        }
         legTbody += `<tr style="background:var(--success-bg); font-weight:800;">
           <td colspan="5" class="bold" style="font-size:13.5px; color:var(--success);">OFFICIAL CLOSING BALANCE IN GGL STATEMENT:</td>
           <td class="num bold" style="font-size:15px; color:var(--success);">${closingBalText}</td>
@@ -3201,13 +3321,15 @@ HTML_CONTENT = """<!DOCTYPE html>
           if (dtype === 'bill' && result.invoice) {
             await loadState(0, true);
             openRateModal(result.invoice.invoice_no);
-            showToast(true, `✅ Detected Tax Invoice #${result.invoice.invoice_no} — archived${syncSuffix}`);
+            const ledNote = result.in_ledger === false ? ' (Latest Ledger Missing — upload newer statement later)' : '';
+            showToast(true, `✅ Detected Tax Invoice #${result.invoice.invoice_no} — calculated & archived${ledNote}${syncSuffix}`);
           } else if (dtype === 'ledger') {
             await loadState(0, true);
             showToast(true, `✅ Detected GGL Statement — ${result.message || 'updated'}${syncSuffix}`);
           } else if (result.credit_note) {
             await loadState(0, true);
-            showToast(true, `✅ Detected Credit Note #${result.credit_note.cn_no} (${result.credit_note.cn_type}) — reconciled${syncSuffix}`);
+            const ledNote = result.in_ledger === false ? ' (Latest Ledger Missing — upload newer statement later)' : '';
+            showToast(true, `✅ Detected Credit Note #${result.credit_note.cn_no} (${result.credit_note.cn_type}) — calculated & reconciled${ledNote}${syncSuffix}`);
           } else {
             await loadState(0, true);
             showToast(true, `✅ Document uploaded & reconciled${syncSuffix}`);
@@ -4776,7 +4898,11 @@ class RequestHandler(BaseHTTPRequestHandler):
                                 sync_paths=['recon_state.json', f"pdf_store/{inv_no}.pdf"],
                                 client_ip=self._get_client_ip(),
                             )
-                            res = {'success': True, 'detected_type': 'bill', 'invoice': inv, 'cloud_synced': synced}
+                            inv_in_ledger = any(
+                                e.get('type') == 'INV' and str(e.get('doc_no', '')).strip() == str(inv_no).strip()
+                                for e in (engine.ledger.get('entries', []) if engine.ledger else [])
+                            )
+                            res = {'success': True, 'detected_type': 'bill', 'invoice': inv, 'in_ledger': inv_in_ledger, 'cloud_synced': synced}
 
                 elif doc_kind == 'cn':
                     try:
@@ -4818,7 +4944,11 @@ class RequestHandler(BaseHTTPRequestHandler):
                                 sync_paths=['recon_state.json', f"pdf_store/{cn_no}.pdf"],
                                 client_ip=self._get_client_ip(),
                             )
-                            res = {'success': True, 'detected_type': 'cn', 'credit_note': cn, 'cloud_synced': synced}
+                            cn_in_ledger = any(
+                                e.get('type') == 'CNT' and str(e.get('doc_no', '')).strip() == str(cn_no).strip()
+                                for e in (engine.ledger.get('entries', []) if engine.ledger else [])
+                            )
+                            res = {'success': True, 'detected_type': 'cn', 'credit_note': cn, 'in_ledger': cn_in_ledger, 'cloud_synced': synced}
 
                 else: # ledger
                     try:

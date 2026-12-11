@@ -152,6 +152,27 @@ class ReconEngine:
 
     def get_audit_report(self):
         if not self.ledger or not self.ledger.get('entries'):
+            unlisted_invs = [
+                {
+                    'doc_no': inv_no,
+                    'date': inv.get('invoice_date', ''),
+                    'month_key': inv.get('month_key', ''),
+                    'amount': inv.get('total_amount', 0.0),
+                    'has_rates': bool(inv.get('has_rates')),
+                }
+                for inv_no, inv in sorted(self.invoices.items(), key=lambda x: x[1].get('invoice_date', ''))
+            ]
+            unlisted_cns = [
+                {
+                    'doc_no': cn_no,
+                    'date': cn.get('cn_date', ''),
+                    'target_month': cn.get('target_month', ''),
+                    'cn_type': cn.get('cn_type', ''),
+                    'amount': cn.get('total_amount', 0.0),
+                    'desc': cn.get('desc', ''),
+                }
+                for cn_no, cn in sorted(self.credit_notes.items(), key=lambda x: x[1].get('cn_date', ''))
+            ]
             return {
                 'has_ledger': False,
                 'total_ledger_invs': 0,
@@ -161,6 +182,9 @@ class ReconEngine:
                 'matched_cns': 0,
                 'missing_cns': [],
                 'total_missing_docs': 0,
+                'unlisted_invs': unlisted_invs,
+                'unlisted_cns': unlisted_cns,
+                'total_unlisted_docs': len(unlisted_invs) + len(unlisted_cns),
                 'closing_balance': 0.0,
             }
             
@@ -172,22 +196,50 @@ class ReconEngine:
         ledger_cns = []
         missing_cns = []
         matched_cns = []
+        ledger_inv_nos = set()
+        ledger_cn_nos = set()
         
         for entry in self.ledger['entries']:
             etype = entry.get('type')
             doc_no = str(entry.get('doc_no', '')).strip()
             if etype == 'INV':
+                ledger_inv_nos.add(doc_no)
                 ledger_invs.append(entry)
                 if doc_no in uploaded_invs:
                     matched_invs.append(entry)
                 else:
                     missing_invs.append(entry)
             elif etype == 'CNT':
+                ledger_cn_nos.add(doc_no)
                 ledger_cns.append(entry)
                 if doc_no in uploaded_cns:
                     matched_cns.append(entry)
                 else:
                     missing_cns.append(entry)
+
+        unlisted_invs = [
+            {
+                'doc_no': str(inv_no).strip(),
+                'date': inv.get('invoice_date', ''),
+                'month_key': inv.get('month_key', ''),
+                'amount': inv.get('total_amount', 0.0),
+                'has_rates': bool(inv.get('has_rates')),
+            }
+            for inv_no, inv in sorted(self.invoices.items(), key=lambda x: x[1].get('invoice_date', ''))
+            if str(inv_no).strip() not in ledger_inv_nos
+        ]
+        unlisted_cns = [
+            {
+                'doc_no': str(cn_no).strip(),
+                'date': cn.get('cn_date', ''),
+                'target_month': cn.get('target_month', ''),
+                'cn_type': cn.get('cn_type', ''),
+                'amount': cn.get('total_amount', 0.0),
+                'desc': cn.get('desc', ''),
+            }
+            for cn_no, cn in sorted(self.credit_notes.items(), key=lambda x: x[1].get('cn_date', ''))
+            if str(cn_no).strip() not in ledger_cn_nos
+        ]
                     
         return {
             'has_ledger': True,
@@ -198,6 +250,9 @@ class ReconEngine:
             'matched_cns': len(matched_cns),
             'missing_cns': missing_cns,
             'total_missing_docs': len(missing_invs) + len(missing_cns),
+            'unlisted_invs': unlisted_invs,
+            'unlisted_cns': unlisted_cns,
+            'total_unlisted_docs': len(unlisted_invs) + len(unlisted_cns),
             'closing_balance': self.ledger.get('closing_balance', 0.0)
         }
 
@@ -905,18 +960,28 @@ class ReconEngine:
         audit = self.get_audit_report()
         missing_invs = audit.get('missing_invs', [])
         missing_cns = audit.get('missing_cns', [])
+        unlisted_invs = audit.get('unlisted_invs', [])
+        unlisted_cns = audit.get('unlisted_cns', [])
         ledger_pass = bool(audit.get('has_ledger') and len(missing_invs) == 0 and len(missing_cns) == 0)
+        unlisted_note = ""
+        if unlisted_invs or unlisted_cns:
+            uparts = []
+            if unlisted_invs:
+                uparts.append(f"{len(unlisted_invs)} new Invoice(s)")
+            if unlisted_cns:
+                uparts.append(f"{len(unlisted_cns)} new CN(s)")
+            unlisted_note = f" | Latest Ledger Missing for {' & '.join(uparts)} uploaded after statement cutoff"
         if ledger_pass:
-            c7_detail = f"All {audit.get('total_ledger_invs', 0)} Invoices & {audit.get('total_ledger_cns', 0)} CNs in GGL Ledger matched with uploaded PDFs"
+            c7_detail = f"All {audit.get('total_ledger_invs', 0)} Invoices & {audit.get('total_ledger_cns', 0)} CNs in GGL Ledger matched with uploaded PDFs{unlisted_note}"
         elif not audit.get('has_ledger'):
-            c7_detail = "No GGL Official Statement uploaded yet"
+            c7_detail = f"No GGL Official Statement uploaded yet{unlisted_note}"
         else:
             parts = []
             if missing_invs:
                 parts.append(f"{len(missing_invs)} missing Invoice(s): {', '.join('#' + str(m.get('doc_no')) for m in missing_invs)}")
             if missing_cns:
                 parts.append(f"{len(missing_cns)} missing CN(s): {', '.join('#' + str(m.get('doc_no')) for m in missing_cns)}")
-            c7_detail = "Pending PDF uploads in GGL Ledger — " + "; ".join(parts)
+            c7_detail = "Pending PDF uploads in GGL Ledger — " + "; ".join(parts) + unlisted_note
         checks.append({
             'name': 'GGL Statement Ledger Cross-Audit',
             'status': 'PASS' if ledger_pass else 'FAIL',
