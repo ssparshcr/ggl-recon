@@ -152,16 +152,37 @@ class ReconEngine:
 
     def get_audit_report(self):
         if not self.ledger or not self.ledger.get('entries'):
-            return {'has_ledger': False, 'missing_cns': [], 'matched_cns': []}
+            return {
+                'has_ledger': False,
+                'total_ledger_invs': 0,
+                'matched_invs': 0,
+                'missing_invs': [],
+                'total_ledger_cns': 0,
+                'matched_cns': 0,
+                'missing_cns': [],
+                'total_missing_docs': 0,
+                'closing_balance': 0.0,
+            }
             
-        uploaded_cns = set(self.credit_notes.keys())
+        uploaded_invs = {str(k).strip() for k in self.invoices.keys()}
+        uploaded_cns = {str(k).strip() for k in self.credit_notes.keys()}
+        ledger_invs = []
+        missing_invs = []
+        matched_invs = []
         ledger_cns = []
         missing_cns = []
         matched_cns = []
         
         for entry in self.ledger['entries']:
-            if entry['type'] == 'CNT':
-                doc_no = entry['doc_no']
+            etype = entry.get('type')
+            doc_no = str(entry.get('doc_no', '')).strip()
+            if etype == 'INV':
+                ledger_invs.append(entry)
+                if doc_no in uploaded_invs:
+                    matched_invs.append(entry)
+                else:
+                    missing_invs.append(entry)
+            elif etype == 'CNT':
                 ledger_cns.append(entry)
                 if doc_no in uploaded_cns:
                     matched_cns.append(entry)
@@ -170,9 +191,13 @@ class ReconEngine:
                     
         return {
             'has_ledger': True,
+            'total_ledger_invs': len(ledger_invs),
+            'matched_invs': len(matched_invs),
+            'missing_invs': missing_invs,
             'total_ledger_cns': len(ledger_cns),
             'matched_cns': len(matched_cns),
             'missing_cns': missing_cns,
+            'total_missing_docs': len(missing_invs) + len(missing_cns),
             'closing_balance': self.ledger.get('closing_balance', 0.0)
         }
 
@@ -874,11 +899,24 @@ class ReconEngine:
 
         # 7. GGL Statement Ledger Cross-Audit
         audit = self.get_audit_report()
-        ledger_pass = bool(audit.get('has_ledger') and len(audit.get('missing_cns', [])) == 0)
+        missing_invs = audit.get('missing_invs', [])
+        missing_cns = audit.get('missing_cns', [])
+        ledger_pass = bool(audit.get('has_ledger') and len(missing_invs) == 0 and len(missing_cns) == 0)
+        if ledger_pass:
+            c7_detail = f"All {audit.get('total_ledger_invs', 0)} Invoices & {audit.get('total_ledger_cns', 0)} CNs in GGL Ledger matched with uploaded PDFs"
+        elif not audit.get('has_ledger'):
+            c7_detail = "No GGL Official Statement uploaded yet"
+        else:
+            parts = []
+            if missing_invs:
+                parts.append(f"{len(missing_invs)} missing Invoice(s): {', '.join('#' + str(m.get('doc_no')) for m in missing_invs)}")
+            if missing_cns:
+                parts.append(f"{len(missing_cns)} missing CN(s): {', '.join('#' + str(m.get('doc_no')) for m in missing_cns)}")
+            c7_detail = "Pending PDF uploads in GGL Ledger — " + "; ".join(parts)
         checks.append({
             'name': 'GGL Statement Ledger Cross-Audit',
             'status': 'PASS' if ledger_pass else 'FAIL',
-            'detail': f"All {audit.get('total_ledger_cns', 0)} Ledger CNs matched with uploaded PDFs"
+            'detail': c7_detail
         })
 
         # 8. Net Grand Position Audit (Dynamic Balance Verification)

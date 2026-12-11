@@ -1702,8 +1702,13 @@ HTML_CONTENT = """<!DOCTYPE html>
         </div>
         <div class="audit-stat-divider"></div>
         <div class="audit-stat-item">
+          <div class="audit-stat-label">Invoices in GGL Ledger</div>
+          <div class="audit-stat-val" id="audit-total-invs">0 / 0</div>
+        </div>
+        <div class="audit-stat-divider"></div>
+        <div class="audit-stat-item">
           <div class="audit-stat-label">CNs in GGL Ledger</div>
-          <div class="audit-stat-val" id="audit-total-cns">26 / 26</div>
+          <div class="audit-stat-val" id="audit-total-cns">0 / 0</div>
         </div>
         <div class="audit-stat-divider"></div>
         <div class="audit-stat-item">
@@ -1958,20 +1963,21 @@ HTML_CONTENT = """<!DOCTYPE html>
       <div id="ledger-missing-alert" style="display:none; padding:16px 20px; background:var(--warning-bg); border-bottom:1px solid var(--warning-border);">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
           <div style="font-size:13.5px; font-weight:800; color:var(--warning); display:flex; align-items:center; gap:8px;">
-            <span>⚠️</span> <span>Action Required: Credit Notes in GGL Statement Missing from Database</span>
+            <span>⚠️</span> <span id="ledger-missing-title">Action Required: Documents in GGL Statement Missing from Database</span>
           </div>
           <span class="badge badge-warning" id="ledger-missing-count" style="font-size:11px;">0 Missing</span>
         </div>
         <p style="font-size:12px; color:var(--text); line-height:1.4; margin-bottom:12px;">
-          The official GGL statement lists the following credit note transactions which have not been uploaded as PDF documents yet. Please upload their PDF copies to enable line-by-line verification and automatic reconciliation.
+          The official GGL statement lists the following Tax Invoice(s) and Credit Note(s) which have not been uploaded as PDF documents yet. Please upload their PDF copies via the Upload box above to enable line-by-line verification and automatic reconciliation.
         </p>
-        <div class="table-container" style="border:1px solid var(--border); border-radius:8px; background:var(--card-bg); max-height:220px; overflow-y:auto;">
-          <table style="min-width:700px; font-size:11.5px;">
+        <div class="table-container" style="border:1px solid var(--border); border-radius:8px; background:var(--card-bg); max-height:260px; overflow-y:auto;">
+          <table style="min-width:740px; font-size:11.5px;">
             <thead>
               <tr>
                 <th>Statement Date</th>
-                <th>Credit Note #</th>
-                <th class="num">Credit Amount (₹)</th>
+                <th class="center">Doc Type</th>
+                <th>Document No.</th>
+                <th class="num">Amount (₹)</th>
                 <th>Statement Remarks</th>
                 <th class="center">Status</th>
               </tr>
@@ -1985,7 +1991,7 @@ HTML_CONTENT = """<!DOCTYPE html>
       <div id="ledger-all-matched-banner" style="padding:14px 22px; background:var(--success-bg); border-bottom:1px solid var(--success-border); display:flex; align-items:center; gap:10px;">
         <span style="font-size:18px;">✅</span>
         <span style="font-size:13px; font-weight:700; color:var(--success);" id="ledger-matched-msg">
-          100% Cross-Audited: All Credit Notes in GGL's Official Statement are present and verified in your database.
+          100% Cross-Audited: All Invoices &amp; Credit Notes in GGL's Official Statement are present and verified in your database.
         </span>
       </div>
 
@@ -2658,6 +2664,9 @@ HTML_CONTENT = """<!DOCTYPE html>
 
         // Dynamic Audit Banner & GGL Statement Closing Balance
         const audit = appState.audit || {};
+        const missingInvs = audit.missing_invs || [];
+        const totalLedgerInvs = audit.total_ledger_invs || 0;
+        const matchedInvs = audit.matched_invs || 0;
         const missingCns = audit.missing_cns || [];
         const totalLedgerCns = audit.total_ledger_cns || 0;
         const matchedCns = audit.matched_cns || 0;
@@ -2667,6 +2676,7 @@ HTML_CONTENT = """<!DOCTYPE html>
         const bannerEl = document.getElementById('audit-banner');
         const headlineEl = document.getElementById('audit-headline');
         const subtextEl = document.getElementById('audit-subtext');
+        const totalInvsEl = document.getElementById('audit-total-invs');
         const totalCnsEl = document.getElementById('audit-total-cns');
         const closingBalEl = document.getElementById('audit-closing-bal');
         const kpiLedgerBalEl = document.getElementById('kpi-ledger-bal');
@@ -2681,23 +2691,40 @@ HTML_CONTENT = """<!DOCTYPE html>
           safetyValEl.style.color = (safety.status === 'PASSED') ? 'var(--success)' : 'var(--danger)';
         }
 
-        if (missingCns.length > 0) {
+        if (totalInvsEl) {
+          totalInvsEl.innerHTML = `<span style="color:${missingInvs.length > 0 ? 'var(--danger)' : 'var(--success)'}">${matchedInvs} / ${totalLedgerInvs}</span>`;
+        }
+        if (totalCnsEl) {
+          totalCnsEl.innerHTML = `<span style="color:${missingCns.length > 0 ? 'var(--danger)' : 'var(--success)'}">${matchedCns} / ${totalLedgerCns}</span>`;
+        }
+
+        if (missingInvs.length > 0 || missingCns.length > 0) {
           if (bannerEl) {
             bannerEl.style.borderLeftColor = 'var(--danger)';
             bannerEl.style.background = 'linear-gradient(180deg, var(--card-bg), var(--danger-bg))';
           }
-          if (headlineEl) headlineEl.innerHTML = `<span style="color:var(--danger)">⚠️ ACTION REQUIRED: ${missingCns.length} Credit Note(s) in GGL Statement Missing from Database</span>`;
-          let misList = missingCns.map(m => `#${m.doc_no} (${fmt(m.cr)})`).join(', ');
-          if (subtextEl) subtextEl.innerHTML = `Your uploaded GGL Statement has ${missingCns.length} credit notes not yet uploaded to the database: <strong>${misList}</strong>. Please upload these PDFs.`;
-          if (totalCnsEl) totalCnsEl.innerHTML = `<span style="color:var(--danger)">${matchedCns} / ${totalLedgerCns}</span>`;
+          const titleParts = [];
+          if (missingInvs.length > 0) titleParts.push(`${missingInvs.length} Invoice(s)`);
+          if (missingCns.length > 0) titleParts.push(`${missingCns.length} Credit Note(s)`);
+          if (headlineEl) headlineEl.innerHTML = `<span style="color:var(--danger)">⚠️ ACTION REQUIRED: ${titleParts.join(' &amp; ')} in GGL Statement Missing from Database</span>`;
+
+          const detailParts = [];
+          if (missingInvs.length > 0) {
+            const invList = missingInvs.map(m => `#${escHtml(m.doc_no)} (${fmt(m.dr)})`).join(', ');
+            detailParts.push(`<strong>Invoices (${missingInvs.length}):</strong> ${invList}`);
+          }
+          if (missingCns.length > 0) {
+            const cnList = missingCns.map(m => `#${escHtml(m.doc_no)} (${fmt(m.cr)})`).join(', ');
+            detailParts.push(`<strong>Credit Notes (${missingCns.length}):</strong> ${cnList}`);
+          }
+          if (subtextEl) subtextEl.innerHTML = `Your uploaded GGL Statement has pending PDFs not yet uploaded to the database — ${detailParts.join(' &nbsp;|&nbsp; ')}. Please upload these PDFs.`;
         } else {
           if (bannerEl) {
             bannerEl.style.borderLeftColor = 'var(--success)';
             bannerEl.style.background = 'var(--card-bg)';
           }
           if (headlineEl) headlineEl.innerHTML = `<span>100% Double-Checked Safety Audit Passed — All Calculations Verified</span>`;
-          if (subtextEl) subtextEl.textContent = `Zero duplicate CN allocations. F&E CN #3242 strictly in May (#1303). F&E CN #6041 strictly in June (#2138). All ${totalLedgerCns} GGL Ledger CNs verified.`;
-          if (totalCnsEl) totalCnsEl.innerHTML = `<span style="color:var(--success)">${totalLedgerCns} / ${totalLedgerCns}</span>`;
+          if (subtextEl) subtextEl.textContent = `Zero duplicate CN allocations. F&E CN #3242 strictly in May (#1303). F&E CN #6041 strictly in June (#2138). All ${totalLedgerInvs} Invoices & ${totalLedgerCns} Credit Notes in GGL Ledger verified.`;
         }
       } catch (errMonthly) {
         console.error('Error in renderDashboard monthly:', errMonthly);
@@ -2933,29 +2960,52 @@ HTML_CONTENT = """<!DOCTYPE html>
       // 4. GGL Statement Ledger Table (FY 26-27)
       try {
         const audit = appState.audit || {};
+        const missingInvs = audit.missing_invs || [];
+        const totalLedgerInvs = audit.total_ledger_invs || 0;
         const missingCns = audit.missing_cns || [];
         const totalLedgerCns = audit.total_ledger_cns || 0;
         const closingBal = (audit.closing_balance !== undefined) ? audit.closing_balance : (appState.ledger ? appState.ledger.closing_balance : 0);
         const closingBalText = (closingBal < 0 ? `-₹${Math.abs(closingBal).toLocaleString('en-IN', {minimumFractionDigits:2})} Cr` : `₹${Number(closingBal).toLocaleString('en-IN', {minimumFractionDigits:2})} Dr`);
 
-        // Missing CNs alert box in Tab 5
+        // Missing Documents (Invoices + CNs) alert box in Tab 5
         const missingBox = document.getElementById('ledger-missing-alert');
         const matchedBox = document.getElementById('ledger-all-matched-banner');
         const missingTbody = document.getElementById('ledger-missing-tbody');
         const missingCountEl = document.getElementById('ledger-missing-count');
+        const missingTitleEl = document.getElementById('ledger-missing-title');
         const matchedMsgEl = document.getElementById('ledger-matched-msg');
 
-        if (missingCns.length > 0) {
+        const missingDocs = [
+          ...missingInvs.map(m => ({ ...m, _kind: 'INV', _amt: m.dr || 0 })),
+          ...missingCns.map(m => ({ ...m, _kind: 'CNT', _amt: m.cr || 0 }))
+        ];
+
+        if (missingDocs.length > 0) {
           if (missingBox) missingBox.style.display = 'block';
           if (matchedBox) matchedBox.style.display = 'none';
-          if (missingCountEl) missingCountEl.textContent = `${missingCns.length} Missing`;
+          const countBreakdown = [];
+          if (missingInvs.length > 0) countBreakdown.push(`${missingInvs.length} Inv`);
+          if (missingCns.length > 0) countBreakdown.push(`${missingCns.length} CN`);
+          if (missingCountEl) missingCountEl.textContent = `${missingDocs.length} Missing (${countBreakdown.join(', ')})`;
+          if (missingTitleEl) {
+            const labelParts = [];
+            if (missingInvs.length > 0) labelParts.push('Tax Invoices');
+            if (missingCns.length > 0) labelParts.push('Credit Notes');
+            missingTitleEl.textContent = `Action Required: ${labelParts.join(' & ')} in GGL Statement Missing from Database`;
+          }
           let misRows = '';
-          missingCns.forEach(m => {
+          missingDocs.forEach(m => {
+            const isInv = m._kind === 'INV';
+            const typeBadge = isInv
+              ? '<span class="badge" style="background:rgba(59,130,246,0.16); color:var(--accent); border:1px solid rgba(59,130,246,0.35);">TAX INVOICE</span>'
+              : '<span class="badge badge-info">CREDIT NOTE</span>';
+            const remarkText = m.remarks ? escHtml(m.remarks) : (isInv ? 'Tax Invoice (Debit)' : 'Credit Note');
             misRows += `<tr>
-              <td>${m.date}</td>
-              <td class="bold mono"><span class="badge badge-danger">Needs Upload</span> #${m.doc_no}</td>
-              <td class="num bold" style="color:var(--danger)">${fmt(m.cr)}</td>
-              <td>${m.remarks || 'Credit Note'}</td>
+              <td>${escHtml(m.date)}</td>
+              <td class="center">${typeBadge}</td>
+              <td class="bold mono"><span class="badge badge-danger">Needs Upload</span> #${escHtml(m.doc_no)}</td>
+              <td class="num bold" style="color:var(--danger)">${fmt(m._amt)}</td>
+              <td>${remarkText}</td>
               <td class="center"><span class="badge badge-warning">Upload PDF</span></td>
             </tr>`;
           });
@@ -2963,16 +3013,23 @@ HTML_CONTENT = """<!DOCTYPE html>
         } else {
           if (missingBox) missingBox.style.display = 'none';
           if (matchedBox) matchedBox.style.display = 'flex';
-          if (matchedMsgEl) matchedMsgEl.textContent = `100% Cross-Audited: All ${totalLedgerCns} Credit Notes in GGL's Official Statement are present and verified in your database.`;
+          if (matchedMsgEl) matchedMsgEl.textContent = `100% Cross-Audited: All ${totalLedgerInvs} Invoices & ${totalLedgerCns} Credit Notes in GGL's Official Statement are present and verified in your database.`;
         }
 
         const ledgerEntries = (appState.ledger && appState.ledger.entries) ? appState.ledger.entries : [];
         let legTbody = '';
         ledgerEntries.forEach(l => {
-          let docHtml = l.doc_no;
+          let docHtml = escHtml(l.doc_no);
           if (['INV', 'CNT'].includes(l.type) && l.doc_no && l.doc_no !== '-') {
-            let pillClass = l.type === 'CNT' ? 'pdf-pill-cn' : '';
-            docHtml = pdfLink(l.doc_no, l.doc_no, pillClass);
+            const isPresent = l.type === 'INV'
+              ? Boolean(appState.invoices && appState.invoices[l.doc_no])
+              : Boolean(appState.credit_notes && appState.credit_notes[l.doc_no]);
+            if (isPresent) {
+              let pillClass = l.type === 'CNT' ? 'pdf-pill-cn' : '';
+              docHtml = pdfLink(l.doc_no, l.doc_no, pillClass);
+            } else {
+              docHtml = `<span style="color:var(--danger); font-weight:700;">#${escHtml(l.doc_no)}</span> <span class="badge badge-danger" style="font-size:10px; margin-left:4px;">Missing PDF</span>`;
+            }
           }
           legTbody += `<tr>
             <td class="center">${l.date}</td>
@@ -4808,7 +4865,20 @@ class RequestHandler(BaseHTTPRequestHandler):
                             cb_str = f"-₹{abs(cb):,.2f} Cr" if cb < 0 else f"₹{cb:,.2f} Dr"
                             prev_cb_str = f"-₹{abs(prev_cb):,.2f} Cr" if prev_cb < 0 else f"₹{prev_cb:,.2f} Dr"
                             up_date = datetime.now().strftime('%Y-%m-%d')
-                            msg = f"GGL Statement updated successfully! {diff_count} new transaction(s) incorporated. Updated closing balance: {cb_str}" if diff_count > 0 else f"GGL Statement of Account updated successfully with {len(new_entries)} transactions."
+                            audit_rpt = engine.get_audit_report()
+                            m_invs = audit_rpt.get('missing_invs', [])
+                            m_cns = audit_rpt.get('missing_cns', [])
+                            pending_parts = []
+                            if m_invs:
+                                pending_parts.append(f"{len(m_invs)} Invoice(s): {', '.join('#' + str(x.get('doc_no')) for x in m_invs)}")
+                            if m_cns:
+                                pending_parts.append(f"{len(m_cns)} Credit Note(s): {', '.join('#' + str(x.get('doc_no')) for x in m_cns)}")
+                            pending_suffix = f" Pending upload — {'; '.join(pending_parts)}." if pending_parts else " All invoices & credit notes matched!"
+                            msg = (
+                                f"GGL Statement updated successfully! {diff_count} new transaction(s) incorporated. Updated closing balance: {cb_str}.{pending_suffix}"
+                                if diff_count > 0
+                                else f"GGL Statement of Account updated successfully with {len(new_entries)} transactions.{pending_suffix}"
+                            )
                             led_changes = [
                                 {'field': 'uploaded_on', 'label': 'Uploaded On', 'old_value': '-', 'new_value': up_date},
                                 {'field': 'tx_count', 'label': 'Ledger Transactions', 'old_value': str(prev_cnt), 'new_value': str(len(new_entries))},
