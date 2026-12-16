@@ -10,7 +10,7 @@ class ReconEngine:
         base_dir = os.path.dirname(os.path.abspath(__file__))
         default_data_file = os.path.join(base_dir, 'data', 'recon_state.json')
         self.data_file = data_file or os.environ.get('DATA_FILE', default_data_file)
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.invoices = {}       # inv_no -> invoice dict
         self.credit_notes = {}   # cn_no -> cn dict
         self.ledger = {}         # parsed official statement ledger
@@ -26,6 +26,11 @@ class ReconEngine:
                         self.credit_notes = data.get('credit_notes', {})
                         self.ledger = data.get('ledger', {})
                     self._resolve_credit_notes()
+                    changed_defaults = self._apply_default_assumed_rates()
+                    if changed_defaults:
+                        for inv_no in changed_defaults:
+                            self.calculate_invoice(inv_no)
+                        self.save()
                 except Exception as e:
                     print(f"Error loading state: {e}")
 
@@ -40,6 +45,11 @@ class ReconEngine:
         for cn_no, cn in self.credit_notes.items():
             desc = (cn.get('desc') or '').upper()
             cntype = cn.get('cn_type', '')
+
+            # Fix mistaken ARD classification when substring 'ARD' matched MODIGUARD/GUARDIAN
+            if cntype == 'ARD' and 'RATE DIFF' in desc and 'ADDITIONAL' not in desc and not re.search(r'\bARD\b|\bADD\.?\s*R\s*D\b', desc):
+                cn['cn_type'] = 'RD'
+                cntype = 'RD'
 
             # Classify surcharge types
             if 'F&E' in desc or 'ENERGY' in desc or 'EDIFF' in desc or cntype == 'FE_ADJ':
@@ -259,10 +269,12 @@ class ReconEngine:
     def add_invoice(self, inv_dict):
         inv_no = inv_dict['invoice_no']
         if inv_no in self.invoices:
-            existing_items = {it['sr']: it.get('agreed_rate') for it in self.invoices[inv_no].get('items', [])}
+            existing_items = {it['sr']: (it.get('agreed_rate'), it.get('rate_source')) for it in self.invoices[inv_no].get('items', [])}
             for it in inv_dict.get('items', []):
-                if it['sr'] in existing_items and existing_items[it['sr']] is not None:
-                    it['agreed_rate'] = existing_items[it['sr']]
+                if it['sr'] in existing_items and existing_items[it['sr']][0] is not None:
+                    it['agreed_rate'] = existing_items[it['sr']][0]
+                    if existing_items[it['sr']][1]:
+                        it['rate_source'] = existing_items[it['sr']][1]
             if 'paid_amount' in self.invoices[inv_no]:
                 inv_dict['paid_amount'] = self.invoices[inv_no]['paid_amount']
             if 'payment_date' in self.invoices[inv_no]:
@@ -274,15 +286,105 @@ class ReconEngine:
             
         self.invoices[inv_no] = inv_dict
         self._resolve_credit_notes()
+        self._apply_default_assumed_rates(inv_no)
         self.calculate_invoice(inv_no)
         self.save()
         return inv_no
+
+    def _get_recent_assumed_rate(self, item_type, mm, before_date='', exclude_inv_no=None):
+        """
+        Return the most recent user-confirmed agreed rate for (item_type, mm),
+        falling back to the most recent confirmed rate for item_type, then
+        historical average confirmed rate.
+        """
+        confirmed_rows = []
+        sorted_invs = sorted(
+            self.invoices.items(),
+            key=lambda x: (x[1].get('invoice_date', ''), x[0])
+        )
+        for k, inv in sorted_invs:
+            if exclude_inv_no and k == exclude_inv_no:
+                continue
+            inv_dt = inv.get('invoice_date', '')
+            for it in inv.get('items', []):
+                ar = it.get('agreed_rate')
+                if ar is not None and it.get('rate_source') != 'assumed':
+                    confirmed_rows.append((
+                        inv_dt,
+                        k,
+                        (it.get('item_type') or '').upper(),
+                        float(it.get('mm') or 0.0),
+                        float(ar),
+                        float(it.get('b_rate') or 0.0),
+                    ))
+
+        if not confirmed_rows:
+            return None
+
+        it_type_u = (item_type or '').upper()
+        mm_f = float(mm or 0.0)
+
+        for pool in (
+            [r for r in confirmed_rows if not before_date or not r[0] or r[0] <= before_date],
+            confirmed_rows
+        ):
+            exact_mm = [r for r in pool if r[2] == it_type_u and abs(r[3] - mm_f) < 0.05]
+            if exact_mm:
+                return round(exact_mm[-1][4], 2)
+            same_cat = [r for r in pool if r[2] == it_type_u]
+            if same_cat:
+                return round(same_cat[-1][4], 2)
+
+        return round(sum(r[4] for r in confirmed_rows) / len(confirmed_rows), 2)
+
+    def _apply_default_assumed_rates(self, target_inv_no=None):
+        """
+        Populate unrated invoice items (or items marked as 'assumed') with the
+        most recent confirmed discussed rate so newly uploaded invoices calculate
+        immediately instead of leaving zero/blank amounts.
+        """
+        updated_invs = []
+        targets = [target_inv_no] if target_inv_no else list(self.invoices.keys())
+        for inv_no in targets:
+            inv = self.invoices.get(inv_no)
+            if not inv:
+                continue
+            inv_dt = inv.get('invoice_date', '')
+            inv_changed = False
+            for it in inv.get('items', []):
+                if it.get('agreed_rate') is None or it.get('rate_source') == 'assumed':
+                    default_rate = self._get_recent_assumed_rate(
+                        it.get('item_type'),
+                        it.get('mm'),
+                        before_date=inv_dt,
+                        exclude_inv_no=inv_no,
+                    )
+                    if default_rate is None and it.get('b_rate') is not None:
+                        default_rate = round(float(it.get('b_rate')), 2)
+                    if default_rate is not None:
+                        if it.get('agreed_rate') != default_rate or it.get('rate_source') != 'assumed':
+                            inv_changed = True
+                        it['agreed_rate'] = default_rate
+                        it['rate_source'] = 'assumed'
+            has_assumed = any(it.get('rate_source') == 'assumed' for it in inv.get('items', []))
+            if inv.get('rates_assumed') != has_assumed:
+                inv['rates_assumed'] = has_assumed
+                inv_changed = True
+            if inv_changed:
+                updated_invs.append(inv_no)
+        return updated_invs
 
     def set_agreed_rate(self, inv_no, item_sr, rate):
         if inv_no in self.invoices:
             for it in self.invoices[inv_no]['items']:
                 if it['sr'] == item_sr:
-                    it['agreed_rate'] = float(rate) if rate is not None else None
+                    if rate is not None:
+                        it['agreed_rate'] = float(rate)
+                        it['rate_source'] = 'confirmed'
+                    else:
+                        it['agreed_rate'] = None
+                        it.pop('rate_source', None)
+            self._apply_default_assumed_rates(inv_no)
             self.calculate_invoice(inv_no)
             self.save()
 
@@ -296,9 +398,17 @@ class ReconEngine:
                     if sr in rates:
                         val = rates[sr]
                         try:
-                            it['agreed_rate'] = float(val) if val is not None and str(val).strip() != '' else None
+                            if val is not None and str(val).strip() != '':
+                                it['agreed_rate'] = float(val)
+                                it['rate_source'] = 'confirmed'
+                            else:
+                                it['agreed_rate'] = None
+                                it.pop('rate_source', None)
                         except (ValueError, TypeError):
                             it['agreed_rate'] = None
+                            it.pop('rate_source', None)
+
+            self._apply_default_assumed_rates(inv_no)
 
             if update_surcharges:
                 # F&E Surcharge: Rate per SQMM or Lump-sum
@@ -469,6 +579,8 @@ class ReconEngine:
         inv['pms_cn_received'] = pms_cn_received
         inv['pms_pending'] = round(pms_diff_gst - pms_cn_received, 2)
 
+        inv['rates_assumed'] = any(it.get('rate_source') == 'assumed' for it in inv.get('items', []))
+
         if all_rated and len(inv.get('items', [])) > 0:
             inv['has_rates'] = True
             inv['agreed_base_total'] = round(total_agreed_base, 2)
@@ -522,6 +634,7 @@ class ReconEngine:
                     'actual_total': 0.0,
                     'overbilled_total': 0.0,
                     'has_unrated_invoices': False,
+                    'has_assumed_rates': False,
                     'cd_eligible_total': 0.0,
                     'rd_received': 0.0,
                     'ard_received': 0.0,
@@ -549,6 +662,8 @@ class ReconEngine:
                 entry['overbilled_total'] += inv.get('diff_overbilled', 0.0)
             else:
                 entry['has_unrated_invoices'] = True
+            if inv.get('rates_assumed'):
+                entry['has_assumed_rates'] = True
 
         # 2. Allocate Credit Notes to Months
         for cn in self.credit_notes.values():
@@ -570,6 +685,7 @@ class ReconEngine:
                     'actual_total': 0.0,
                     'overbilled_total': 0.0,
                     'has_unrated_invoices': False,
+                    'has_assumed_rates': False,
                     'cd_eligible_total': 0.0,
                     'rd_received': 0.0,
                     'ard_received': 0.0,

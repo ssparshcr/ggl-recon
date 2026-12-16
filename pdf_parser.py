@@ -225,7 +225,7 @@ def parse_credit_note_pdf(pdf_path):
         cn_type = 'FE_ADJ'
     elif is_pms:
         cn_type = 'PMS_RET'
-    elif 'ADDITIONAL RATE DIFFERENCE' in full_upper or 'ADD. R D' in full_upper or 'ARD' in full_upper:
+    elif 'ADDITIONAL RATE DIFFERENCE' in full_upper or 'ADD. R D' in full_upper or re.search(r'\bARD\b', full_upper):
         cn_type = 'ARD'
     elif 'RATE DIFF' in full_upper or 'RATE DIFFERENCE' in full_upper or ' R D' in full_upper:
         cn_type = 'RD'

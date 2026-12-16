@@ -47,6 +47,11 @@ engine = ReconEngine(data_file=os.path.join(DATA_DIR, 'recon_state.json'))
 auth_manager = AuthManager(DATA_DIR)
 audit_logger = AuditLogger(DATA_DIR)
 _mutation_lock = threading.Lock()
+try:
+    if any(inv.get('rates_assumed') for inv in engine.invoices.values()):
+        generate_reconciliation_workbook(engine, EXCEL_PATH)
+except Exception as _ex:
+    print(f"[Startup Excel refresh] {_ex}")
 
 MAX_JSON_BYTES = 1 * 1024 * 1024      # 1 MB max JSON payload
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024   # 25 MB max PDF upload
@@ -2606,13 +2611,14 @@ HTML_CONTENT = """<!DOCTYPE html>
 
           let feNote = (e.fe_received > 0) ? `<div style="font-size:9.5px; color:#F59E0B; font-weight:600; margin-top:2px;">+ ⛽ F&E: ${fmt(e.fe_received)}</div>` : '';
           let pmsNote = (e.pms_received > 0) ? `<div style="font-size:9.5px; color:#C084FC; font-weight:600; margin-top:2px;">+ 🥈 PMS: ${fmt(e.pms_received)}</div>` : '';
+          let assumedNote = e.has_assumed_rates ? `<div style="font-size:9.5px; color:var(--warning); font-weight:700; margin-top:2px;">⚠️ Assumed Recent Rate</div>` : '';
 
           tbody += `<tr>
             <td class="bold">${e.month_key}</td>
             <td class="center mono" style="font-size:11px;">${invIds}</td>
             <td class="num bold">${fmtQty(e.total_sqmm)}</td>
             <td class="num">${fmt(e.billed_total)}</td>
-            <td class="num">${fmt(e.actual_total)}</td>
+            <td class="num">${fmt(e.actual_total)}${assumedNote}</td>
             <td class="num bold">${fmt(e.overbilled_total)}</td>
             <td class="num bold" style="color:var(--success)">${fmt(e.rd_settled_total)}${feNote}${pmsNote}</td>
             <td class="num bold">${monthNetHtml}</td>
@@ -2863,6 +2869,7 @@ HTML_CONTENT = """<!DOCTYPE html>
             <td>${inv.invoice_date}</td>
             <td>
               ${pdfLink(inv.invoice_no, inv.invoice_no)}
+              ${inv.rates_assumed ? '<span class="badge badge-warning" style="font-size:9.5px; margin-left:4px; border:1px solid var(--warning);" title="Calculated automatically using most recent confirmed discussed rate">Assumed Rate</span>' : ''}
               ${unlistedInvSet.has(String(inv.invoice_no)) ? '<span class="badge badge-warning" style="font-size:9.5px; margin-left:4px; border:1px solid var(--warning);">Latest Ledger Missing</span>' : ''}
               ${canEdit ? `<a href="javascript:void(0)" onclick="openRateModal('${inv.invoice_no}')" class="inv-link mono bold" style="margin-left:4px; font-size:12px;" title="Edit Discussed Rates & Surcharges">✏️</a>` : ''}
             </td>
@@ -2888,7 +2895,10 @@ HTML_CONTENT = """<!DOCTYPE html>
             let bRate = it.b_rate || 0;
             let aRate = it.agreed_rate || 0;
             let rateDiff = (bRate - aRate).toFixed(1);
-            let itemOverbill = it.actual_amount ? (it.billed_amount - it.actual_amount).toFixed(2) : '-';
+            let itemOverbill = (it.actual_amount !== null && it.actual_amount !== undefined) ? (it.billed_amount - it.actual_amount).toFixed(2) : '-';
+            let hasRateVal = (it.agreed_rate !== null && it.agreed_rate !== undefined);
+            let isItemAssumed = it.rate_source === 'assumed';
+            let rateTag = isItemAssumed ? ' <span class="badge badge-warning" style="font-size:9px; padding:1px 5px; border:1px solid var(--warning);">Assumed</span>' : '';
 
             subItems += `<tr>
               <td class="center">#${it.sr}</td>
@@ -2898,9 +2908,9 @@ HTML_CONTENT = """<!DOCTYPE html>
               <td class="num">${it.qty}</td>
               <td class="num bold">${fmtQty(it.sqmm)}</td>
               <td class="num">${fmt(bRate)}</td>
-              <td class="num bold" style="color:var(--primary); font-size:13px;">${aRate ? fmt(aRate) : 'Not Set'}</td>
-              <td class="num" style="color:var(--warning)">${aRate ? '₹' + rateDiff + '/sqmm' : '-'}</td>
-              <td class="num bold" style="color:var(--danger)">${aRate ? fmt(itemOverbill) : '-'}</td>
+              <td class="num bold" style="color:${isItemAssumed ? 'var(--warning)' : 'var(--primary)'}; font-size:13px;">${hasRateVal ? fmt(aRate) + rateTag : 'Not Set'}</td>
+              <td class="num" style="color:var(--warning)">${hasRateVal ? '₹' + rateDiff + '/sqmm' : '-'}</td>
+              <td class="num bold" style="color:var(--danger)">${hasRateVal ? fmt(itemOverbill) : '-'}</td>
             </tr>`;
           });
 
@@ -3322,7 +3332,8 @@ HTML_CONTENT = """<!DOCTYPE html>
             await loadState(0, true);
             openRateModal(result.invoice.invoice_no);
             const ledNote = result.in_ledger === false ? ' (Latest Ledger Missing — upload newer statement later)' : '';
-            showToast(true, `✅ Detected Tax Invoice #${result.invoice.invoice_no} — calculated & archived${ledNote}${syncSuffix}`);
+            const rateNote = result.invoice.rates_assumed ? ' • auto-calculated with recent assumed rate' : '';
+            showToast(true, `✅ Detected Tax Invoice #${result.invoice.invoice_no}${rateNote}${ledNote}${syncSuffix}`);
           } else if (dtype === 'ledger') {
             await loadState(0, true);
             showToast(true, `✅ Detected GGL Statement — ${result.message || 'updated'}${syncSuffix}`);
@@ -3466,12 +3477,16 @@ HTML_CONTENT = """<!DOCTYPE html>
       if (!inv) return;
       
       document.getElementById('modalTitle').textContent = `✏️ Enter Discussed Rates & Surcharges for Invoice #${inv.invoice_no} (${inv.invoice_date})`;
+      const assumedBanner = inv.rates_assumed
+        ? `<div style="margin-top:8px; padding:7px 10px; border-radius:6px; background:var(--warning-bg); border:1px solid var(--warning-border); color:var(--warning); font-size:11.5px; font-weight:700;">💡 Pre-filled with your most recent discussed rates (Assumed). Keep as-is or edit and click Save to confirm.</div>`
+        : '';
       document.getElementById('modalInvSummary').innerHTML = `
         <strong>Total Bill Amount:</strong> ${fmt(inv.total_amount)} &nbsp;|&nbsp; 
         <strong>F&E:</strong> ${fmt(inv.fe)} &nbsp;|&nbsp; 
         <strong>PMS:</strong> ${fmt(inv.pms)} &nbsp;|&nbsp; 
         <strong>INS:</strong> ${fmt(inv.ins)} &nbsp;|&nbsp; 
         <strong>Total SQMM:</strong> ${fmtQty(inv.total_sqmm)}
+        ${assumedBanner}
       `;
 
       // F&E Surcharge Display & Inputs
@@ -3548,6 +3563,9 @@ HTML_CONTENT = """<!DOCTYPE html>
       let tbody = '';
       inv.items.forEach(it => {
         const rateVal = (it.agreed_rate !== null && it.agreed_rate !== undefined) ? it.agreed_rate : '';
+        const srcTag = it.rate_source === 'assumed'
+          ? `<div style="font-size:10px; color:var(--warning); font-weight:700; margin-top:3px;">Assumed (Recent Rate)</div>`
+          : '';
         tbody += `<tr>
           <td class="center">#${it.sr}</td>
           <td><strong>${it.desc}</strong></td>
@@ -3558,6 +3576,7 @@ HTML_CONTENT = """<!DOCTYPE html>
           <td class="num" style="color:var(--text-muted)">${fmt(it.b_rate)}</td>
           <td class="center">
             <input type="number" step="0.5" class="rate-input" data-sr="${it.sr}" value="${rateVal}" placeholder="e.g. 95">
+            ${srcTag}
           </td>
         </tr>`;
       });
@@ -4766,6 +4785,13 @@ class RequestHandler(BaseHTTPRequestHandler):
                     changes = _build_invoice_rate_changes(old_snapshot, new_inv)
 
                     m_key = new_inv.get('month_key') or new_inv.get('invoice_date', '')[:7]
+                    if not changes and old_snapshot.get('rates_assumed') and not new_inv.get('rates_assumed'):
+                        changes.append({
+                            'field': 'rate_source',
+                            'label': 'Rate Confirmation',
+                            'old_value': 'Assumed (Recent Rate)',
+                            'new_value': 'Confirmed by User',
+                        })
                     summary_txt = (
                         ', '.join(f"{c['label']}: {c['old_value']} → {c['new_value']}" for c in changes[:3])
                         if changes else f"Saved Invoice #{inv_no} ({m_key}) rates (no net change)."
@@ -4891,6 +4917,17 @@ class RequestHandler(BaseHTTPRequestHandler):
                                 {'field': 'uploaded_on', 'label': 'Uploaded On', 'old_value': '-', 'new_value': up_date},
                                 {'field': 'total_amount', 'label': 'Total Billed Amount', 'old_value': '-', 'new_value': f"₹{inv.get('total_amount', 0):,.2f} ({inv.get('total_sqmm', 0):,.2f} sqmm)"},
                             ]
+                            if inv.get('rates_assumed'):
+                                assumed_str = ', '.join(
+                                    f"Sr#{it.get('sr')} {it.get('mm')}mm {it.get('item_type')}: ₹{it.get('agreed_rate')}"
+                                    for it in inv.get('items', [])
+                                )
+                                inv_changes.append({
+                                    'field': 'assumed_rates',
+                                    'label': 'Auto-Applied Assumed Rate',
+                                    'old_value': 'None',
+                                    'new_value': f"{assumed_str} (Expected Cost ₹{inv.get('actual_total', 0):,.2f})",
+                                })
                             _, synced, sync_info = _record_and_sync(
                                 user, 'UPLOAD_BILL', 'uploads', f"Invoice #{inv_no} ({inv.get('month_key', '')})",
                                 f"Uploaded Invoice #{inv_no} (Invoice Date: {inv.get('invoice_date')}, Uploaded On: {up_date}, Amount: ₹{inv.get('total_amount', 0):,.2f}).",
