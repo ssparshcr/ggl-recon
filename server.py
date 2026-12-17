@@ -641,7 +641,7 @@ LOGIN_HTML = """<!DOCTYPE html>
 
       <div id="error-box" class="error-box" role="alert"></div>
 
-      <form id="login-form" onsubmit="handleLogin(event)">
+      <form id="login-form" onsubmit="return handleLogin(event);" novalidate>
         __LOGIN_FIRM_INPUT__
         <div class="form-group">
           <label for="username"><span>Login ID</span></label>
@@ -763,21 +763,35 @@ LOGIN_HTML = """<!DOCTYPE html>
       }
     }
 
+    let isLoggingIn = false;
     async function handleLogin(e) {
-      e.preventDefault();
+      if (e && typeof e.preventDefault === 'function') e.preventDefault();
+      if (isLoggingIn) return false;
       const errBox = document.getElementById('error-box');
       const btn = document.getElementById('submit-btn');
       const shell = document.getElementById('auth-shell');
-      errBox.style.display = 'none';
-      if (shell) shell.classList.remove('shake');
-      btn.disabled = true;
-      btn.textContent = '⏳ Verifying Credentials...';
-
-      const username = document.getElementById('username').value.trim();
-      const password = document.getElementById('password').value;
-      const remember = document.getElementById('remember').checked;
+      const usernameEl = document.getElementById('username');
+      const passwordEl = document.getElementById('password');
+      const username = (usernameEl ? usernameEl.value : '').trim();
+      const password = passwordEl ? passwordEl.value : '';
+      const remember = Boolean(document.getElementById('remember') && document.getElementById('remember').checked);
       const firmEl = document.getElementById('firm_id');
       const firm_id = firmEl ? firmEl.value.trim() : '';
+
+      errBox.style.display = 'none';
+      if (shell) shell.classList.remove('shake');
+      if (!username || !password) {
+        errBox.textContent = '⚠️ Please enter both Login ID and Password.';
+        errBox.style.display = 'block';
+        if (shell) { void shell.offsetWidth; shell.classList.add('shake'); }
+        if (!username && usernameEl) usernameEl.focus();
+        else if (passwordEl) passwordEl.focus();
+        return false;
+      }
+
+      isLoggingIn = true;
+      btn.disabled = true;
+      btn.textContent = '⏳ Verifying Credentials...';
 
       try {
         const res = await fetch('/api/login', {
@@ -789,6 +803,7 @@ LOGIN_HTML = """<!DOCTYPE html>
         if (data.success) {
           btn.textContent = '✅ Verified! Opening Dashboard...';
           window.location.href = '/';
+          return false;
         } else {
           errBox.textContent = '⚠️ ' + (data.error || 'Authentication failed.');
           errBox.style.display = 'block';
@@ -801,8 +816,34 @@ LOGIN_HTML = """<!DOCTYPE html>
         errBox.style.display = 'block';
         btn.disabled = false;
         btn.textContent = '🔐 Sign In to Dashboard';
+      } finally {
+        isLoggingIn = false;
       }
+      return false;
     }
+
+    ['username', 'password', 'remember', 'firm_id'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) {
+        el.addEventListener('keydown', (ev) => {
+          if ((ev.key === 'Enter' || ev.keyCode === 13) && !ev.isComposing) {
+            ev.preventDefault();
+            handleLogin(ev);
+          }
+        });
+      }
+    });
+    ['forgot-username', 'forgot-email'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) {
+        el.addEventListener('keydown', (ev) => {
+          if ((ev.key === 'Enter' || ev.keyCode === 13) && !ev.isComposing) {
+            ev.preventDefault();
+            submitForgotPassword();
+          }
+        });
+      }
+    });
   </script>
 </body>
 </html>
