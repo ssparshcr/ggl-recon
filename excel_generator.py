@@ -1,5 +1,6 @@
 import os
 import json
+from datetime import datetime
 try:
     import openpyxl
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
@@ -78,21 +79,26 @@ def auto_fit_columns(ws, min_width=12):
 
 
 
-def add_historical_main_sheet(wb, engine):
+def add_historical_main_sheet(wb, engine, firm_meta=None):
+    fmeta = firm_meta or {}
+    firm_id = (fmeta.get('firm_id') or getattr(engine, 'firm_id', 'mehta_impex') or 'mehta_impex').strip().lower()
+    firm_name = (fmeta.get('firm_name') or 'Mehta Impex').strip()
+    is_primary = (firm_id == 'mehta_impex')
+
     ws = wb.create_sheet(title='MAIN (Historical Format)')
     ws.title = 'MAIN (Historical Format)'
     ws.views.sheetView[0].showGridLines = True
     
     # Document Header
-    ws['A1'] = "MEHTA IMPEX — GUJARAT GUARDIAN LIMITED (GGL)"
+    ws['A1'] = f"{firm_name.upper()} — GUJARAT GUARDIAN LIMITED (GGL)"
     ws['A1'].font = FONT_TITLE
-    ws['A2'] = "Historical Item-wise & Bill-wise Rate Difference Audit (Replicating Original Excel Format 'MAIN')"
+    ws['A2'] = "Item-wise & Bill-wise Rate Difference Audit (Replicating Master Audit Format 'MAIN')"
     ws['A2'].font = Font(name='Segoe UI', size=10, italic=True, color='475569')
     
     ws['A3'] = "Includes Dedicated Fuel & Energy (F&E) and Precious Metal Surcharge (PMS) Credit Note Tracking alongside RD and CD"
     ws['A3'].font = FONT_NOTE
 
-    # Explicit CN Mapping for FY 26-27 Invoices
+    # Explicit CN Mapping ONLY for primary firm's pre-verified FY 26-27 invoices; client firms resolve 100% dynamically
     cn_map = {
         '2026200000536': {
             'rd_cns': ['2026600000898', '2026600001433', '2026600000990'],
@@ -130,7 +136,7 @@ def add_historical_main_sheet(wb, engine):
             'fe_cns': [],
             'pms_cns': []
         }
-    }
+    } if is_primary else {}
 
     invoices = sorted(engine.invoices.values(), key=lambda x: x.get('invoice_date', ''))
     
@@ -484,16 +490,19 @@ def add_historical_main_sheet(wb, engine):
         ws[f"AF{sum_row}"].font = FONT_BOLD
         
         remarks = []
-        if inv_no == '2026200001303':
-            remarks.append("May Boosters #2285 & #2420 (₹60.6K)")
-            remarks.append("F&E CN #2026600003242 (₹15,233.00)")
-        elif inv_no == '2026200002138':
-            remarks.append("June Booster #4784 (₹26.3K)")
-            remarks.append("F&E CN #2026600006041 (₹10,047.00)")
-        elif inv_no in ['2026200003174', '2026200003536']:
-            remarks.append("Aug ARD settlement CNs #7765 / #7892")
-        elif inv_no == '2026200004977':
-            remarks.append("Exact bill CN #9498 + extra ARD CN #10213")
+        if is_primary:
+            if inv_no == '2026200001303':
+                remarks.append("May Boosters #2285 & #2420 (₹60.6K)")
+                remarks.append("F&E CN #2026600003242 (₹15,233.00)")
+            elif inv_no == '2026200002138':
+                remarks.append("June Booster #4784 (₹26.3K)")
+                remarks.append("F&E CN #2026600006041 (₹10,047.00)")
+            elif inv_no in ['2026200003174', '2026200003536']:
+                remarks.append("Aug ARD settlement CNs #7765 / #7892")
+            elif inv_no == '2026200004977':
+                remarks.append("Exact bill CN #9498 + extra ARD CN #10213")
+        if inv.get('rates_assumed'):
+            remarks.append("Using Assumed Recent Rate")
 
         ws[f"AG{sum_row}"].value = " | ".join(remarks)
         ws[f"AG{sum_row}"].font = FONT_NOTE
@@ -578,7 +587,7 @@ def add_historical_main_sheet(wb, engine):
     ws[f"A{tot_row}"].font = Font(name='Segoe UI', size=10, bold=True, color='FFFFFF')
     ws[f"A{tot_row}"].fill = HEADER_FILL
     
-    sum_rows_str = lambda col: '+'.join([f"{col}{sr}" for sr in summary_rows])
+    sum_rows_str = lambda col: '+'.join([f"{col}{sr}" for sr in summary_rows]) or '0'
     
     ws[f"G{tot_row}"].value = f"={sum_rows_str('G')}"
     ws[f"H{tot_row}"].value = f"={sum_rows_str('H')}"
@@ -757,8 +766,8 @@ def add_historical_main_sheet(wb, engine):
         ("2. Total Actual Discussed Cost", f"=R{tot_row}", "Calculated based on agreed discussed rates (inc. 18% GST)"),
         ("3. Total Discussed Rate Difference (DIFF)", f"=T{tot_row}", "Total gross overbilling across all dispatches (Billed - Actual)"),
         ("4. Total RD / ARD Settled via Credit Notes", f"=X{tot_row}", "Sum of all monthly RD/ARD credit notes issued by GGL"),
-        ("5. Net Rate Difference Position (Settled - DIFF)", f"=X{tot_row}-T{tot_row}", "Surplus credit in Mehta Impex favor (Extra Credit if positive / Pending if negative)"),
-        ("6. Total Fuel & Energy (F&E) CNs Credited", f"=AA{tot_row}", "F&E Surcharge refund credit notes issued by GGL (CN #3242 & #6041)"),
+        ("5. Net Rate Difference Position (Settled - DIFF)", f"=X{tot_row}-T{tot_row}", f"Net RD position for {firm_name} (Extra Credit if positive / Claim Pending if negative)"),
+        ("6. Total Fuel & Energy (F&E) CNs Credited", f"=AA{tot_row}", "F&E Surcharge refund credit notes issued by GGL"),
         ("7. Total Precious Metal Surcharge (PMS) CNs Credited", f"=AC{tot_row}", "PMS Surcharge refund credit notes issued by GGL"),
         ("8. Total Cash Discount (CD 3%) Payable", f"=AD{tot_row}", "3% Cash Discount on net purchases (Turnaround prompt payment)"),
         ("9. Total Cash Discount (CD) Received", f"=AE{tot_row}", "Total CD credit notes issued by GGL"),
@@ -789,7 +798,7 @@ def add_historical_main_sheet(wb, engine):
         c_desc.border = THIN_BORDER
         ws.merge_cells(f"M{row_n}:Y{row_n}")
 
-    # Detailed Audit Findings Box
+    # Detailed Audit Findings Box (Primary firm detailed notes; generic summary for other SaaS firms)
     r_exp = r_aud + len(audit_lines) + 2
     ws.merge_cells(f"C{r_exp}:Y{r_exp}")
     ws[f"C{r_exp}"].value = "💡 DETAILED SURCHARGE & INCENTIVE AUDIT FINDINGS (F&E, PMS & BOOSTER CNS)"
@@ -797,13 +806,20 @@ def add_historical_main_sheet(wb, engine):
     ws[f"C{r_exp}"].fill = HIGHLIGHT_FILL
     ws.row_dimensions[r_exp].height = 22
 
-    explanations = [
-        "A. FUEL & ENERGY (F&E) SURCHARGE CREDIT NOTES (₹25,280.00 Total): GGL credited two separate credit notes for Fuel & Energy surcharge adjustments: (1) CN #2026600003242 of ₹15,233.00 dated 19-Jun-2026 for Invoice #2026200001303 ('F&E200001303'), and (2) CN #2026600006041 of ₹10,047.00 dated 14-Jul-2026 for Invoice #2026200002138 ('JUN26 EDIFF200002138'). These are tracked separately from RD/ARD.",
-        "B. PRECIOUS METAL SURCHARGE (PMS): PMS was billed on silvering mirrors (e.g., ₹103.6K in May, ₹101.3K in June, ₹101.7K in July). No separate PMS reversal credit notes have been issued by GGL in FY 2026–27; rates remain at billed list.",
-        "C. MAY 2026 BOOSTER CREDIT NOTES (+₹39,114.38 Surplus): On Invoice #2026200001303, discussed overbilling was ₹82,263.62. GGL issued normal ARD CN #1881 of ₹60,732.00, PLUS two Booster CNs (#2285 for ₹14,162.00 & #2420 for ₹46,484.00), giving total RD credit of ₹1,21,378.00! These Booster incentives exceeded standard discussed diff.",
-        "D. AUGUST 2026 JULY SETTLEMENT CNs (₹63,279.00): In July (Invs #3174 & #3536), overbilling was ₹457,507.60. GGL issued ₹393,791.00 in July, and then issued CN #7765 (₹29,255) & #7892 (₹34,024) in August titled 'ARD JUL26', bringing total July settlement to ₹457,070.00 (leaving only ₹437.60 pending).",
-        "E. NET RECONCILIATION SUMMARY: Glass RD is 100% settled (+₹7,609.75 net extra credit pool). Fuel & Energy surcharges are settled via ₹25,280.00 in CNs. Cash Discount has a remaining recoverable claim of ₹4,109.49."
-    ]
+    if is_primary:
+        explanations = [
+            "A. FUEL & ENERGY (F&E) SURCHARGE CREDIT NOTES (₹25,280.00 Total): GGL credited two separate credit notes for Fuel & Energy surcharge adjustments: (1) CN #2026600003242 of ₹15,233.00 dated 19-Jun-2026 for Invoice #2026200001303 ('F&E200001303'), and (2) CN #2026600006041 of ₹10,047.00 dated 14-Jul-2026 for Invoice #2026200002138 ('JUN26 EDIFF200002138'). These are tracked separately from RD/ARD.",
+            "B. PRECIOUS METAL SURCHARGE (PMS): PMS was billed on silvering mirrors (e.g., ₹103.6K in May, ₹101.3K in June, ₹101.7K in July). No separate PMS reversal credit notes have been issued by GGL in FY 2026–27; rates remain at billed list.",
+            "C. MAY 2026 BOOSTER CREDIT NOTES (+₹39,114.38 Surplus): On Invoice #2026200001303, discussed overbilling was ₹82,263.62. GGL issued normal ARD CN #1881 of ₹60,732.00, PLUS two Booster CNs (#2285 for ₹14,162.00 & #2420 for ₹46,484.00), giving total RD credit of ₹1,21,378.00! These Booster incentives exceeded standard discussed diff.",
+            "D. AUGUST 2026 JULY SETTLEMENT CNs (₹63,279.00): In July (Invs #3174 & #3536), overbilling was ₹457,507.60. GGL issued ₹393,791.00 in July, and then issued CN #7765 (₹29,255) & #7892 (₹34,024) in August titled 'ARD JUL26', bringing total July settlement to ₹457,070.00 (leaving only ₹437.60 pending).",
+            "E. NET RECONCILIATION SUMMARY: Glass RD is 100% settled (+₹7,609.75 net extra credit pool). Fuel & Energy surcharges are settled via ₹25,280.00 in CNs. Cash Discount has a remaining recoverable claim of ₹4,109.49."
+        ]
+    else:
+        explanations = [
+            f"A. FIRM WORKSPACE ISOLATION: This workbook contains strictly isolated GGL billing, Credit Note, and Statement audit records for {firm_name}.",
+            "B. SURCHARGE SEGREGATION: Fuel & Energy (F&E) and Precious Metal Surcharge (PMS) credit notes are tracked separately from basic Glass Rate Difference (RD/ARD) settlements.",
+            "C. ASSUMED VS CONFIRMED RATES: Invoices awaiting discussed rates use recent assumed benchmarks until confirmed in the dashboard's Agreed Rate Editor."
+        ]
 
     for e_i, e_txt in enumerate(explanations):
         curr_e = r_exp + 1 + e_i
@@ -836,7 +852,14 @@ def add_historical_main_sheet(wb, engine):
     return ws
 
 
-def generate_reconciliation_workbook(engine, output_path='/Users/sparshmehta/.gemini/antigravity/scratch/GGL_Master_Reconciliation.xlsx'):
+def generate_reconciliation_workbook(engine, output_path='/Users/sparshmehta/.gemini/antigravity/scratch/GGL_Master_Reconciliation.xlsx', firm_meta=None):
+    fmeta = firm_meta or {}
+    firm_id = (fmeta.get('firm_id') or getattr(engine, 'firm_id', 'mehta_impex') or 'mehta_impex').strip().lower()
+    firm_name = (fmeta.get('firm_name') or 'Mehta Impex').strip()
+    cust_no = (fmeta.get('customer_no') or (engine.ledger.get('customer_no') if engine.ledger else '') or '').strip()
+    fy_label = (fmeta.get('fy_label') or 'FY 2026–27').strip()
+    is_primary = (firm_id == 'mehta_impex')
+
     wb = openpyxl.Workbook()
     
     # -------------------------------------------------------------
@@ -846,25 +869,34 @@ def generate_reconciliation_workbook(engine, output_path='/Users/sparshmehta/.ge
     ws_dash.title = 'Month-wise RD Recon'
     ws_dash.views.sheetView[0].showGridLines = True
     
-    ws_dash['A1'] = "MEHTA IMPEX — GUJARAT GUARDIAN LTD (GGL) RECONCILIATION"
+    ws_dash['A1'] = f"{firm_name.upper()} — GUJARAT GUARDIAN LTD (GGL) RECONCILIATION"
     ws_dash['A1'].font = FONT_TITLE
-    ws_dash['A2'] = "FY 2026–27 Rate Difference (RD/ARD) & Credit Note Tracking (Excluding Historical Pre-2026 Balance)"
+    ws_dash['A2'] = f"{fy_label} Rate Difference (RD/ARD) & Credit Note Tracking"
     ws_dash['A2'].font = Font(name='Segoe UI', size=10, italic=True, color='4A5568')
     
-    # KPI Summary Cards (Rows 4-5)
     # KPI Summary Cards (Rows 4-5)
     monthly_data = engine.get_monthly_reconciliation()
     start_row = 10
     num_months = len(monthly_data)
     end_row = start_row + num_months
+    last_data_row = max(start_row, end_row - 1)
     
-    kpis = [
-        ("Total Billed (FY 26-27)", f"=SUM(F{start_row}:F{end_row-1})", "B4", "C4", "B5", "C5", NAVY),
-        ("Actual Expected Cost", f"=SUM(G{start_row}:G{end_row-1})", "D4", "E4", "D5", "E5", NAVY),
-        ("Overbilled Rate Diff", f"=SUM(H{start_row}:H{end_row-1})", "F4", "G4", "F5", "G5", 'C53030'),
-        ("Total Settled via CNs", f"=SUM(M{start_row}:M{end_row-1})", "H4", "I4", "H5", "I5", '2F855A'),
-        ("Net Extra Credit (Mehta Impex)", f"=M{end_row}-H{end_row}", "J4", "K4", "J5", "K5", '2F855A'),
-    ]
+    if num_months > 0:
+        kpis = [
+            (f"Total Billed ({fy_label})", f"=SUM(F{start_row}:F{last_data_row})", "B4", "C4", "B5", "C5", NAVY),
+            ("Actual Expected Cost", f"=SUM(G{start_row}:G{last_data_row})", "D4", "E4", "D5", "E5", NAVY),
+            ("Overbilled Rate Diff", f"=SUM(H{start_row}:H{last_data_row})", "F4", "G4", "F5", "G5", 'C53030'),
+            ("Total Settled via CNs", f"=SUM(M{start_row}:M{last_data_row})", "H4", "I4", "H5", "I5", '2F855A'),
+            (f"Net RD Position ({firm_name})", f"=M{end_row}-H{end_row}", "J4", "K4", "J5", "K5", '2F855A'),
+        ]
+    else:
+        kpis = [
+            (f"Total Billed ({fy_label})", 0.0, "B4", "C4", "B5", "C5", NAVY),
+            ("Actual Expected Cost", 0.0, "D4", "E4", "D5", "E5", NAVY),
+            ("Overbilled Rate Diff", 0.0, "F4", "G4", "F5", "G5", 'C53030'),
+            ("Total Settled via CNs", 0.0, "H4", "I4", "H5", "I5", '2F855A'),
+            (f"Net RD Position ({firm_name})", 0.0, "J4", "K4", "J5", "K5", '2F855A'),
+        ]
     
     for title, formula, top_l, top_r, bot_l, bot_r, val_color in kpis:
         ws_dash.merge_cells(f"{top_l}:{top_r}")
@@ -1020,22 +1052,28 @@ def generate_reconciliation_workbook(engine, output_path='/Users/sparshmehta/.ge
     t1.alignment = Alignment(horizontal='center', vertical='center')
     
     ws_dash.cell(row=end_row, column=2, value="")
-    format_qty_cell(ws_dash.cell(row=end_row, column=3, value=f"=SUM(C{start_row}:C{end_row-1})"))
-    format_qty_cell(ws_dash.cell(row=end_row, column=4, value=f"=SUM(D{start_row}:D{end_row-1})"))
-    format_qty_cell(ws_dash.cell(row=end_row, column=5, value=f"=SUM(E{start_row}:E{end_row-1})"))
-    
-    format_currency_cell(ws_dash.cell(row=end_row, column=6, value=f"=SUM(F{start_row}:F{end_row-1})"))
-    format_currency_cell(ws_dash.cell(row=end_row, column=7, value=f"=SUM(G{start_row}:G{end_row-1})"))
-    format_currency_cell(ws_dash.cell(row=end_row, column=8, value=f"=SUM(H{start_row}:H{end_row-1})"))
-    
-    ws_dash.cell(row=end_row, column=9, value="")
-    format_currency_cell(ws_dash.cell(row=end_row, column=10, value=f"=SUM(J{start_row}:J{end_row-1})"))
-    format_currency_cell(ws_dash.cell(row=end_row, column=11, value=f"=SUM(K{start_row}:K{end_row-1})"))
-    format_currency_cell(ws_dash.cell(row=end_row, column=12, value=f"=SUM(L{start_row}:L{end_row-1})"))
-    format_currency_cell(ws_dash.cell(row=end_row, column=13, value=f"=SUM(M{start_row}:M{end_row-1})"))
-    
-    # Net Total
-    t_net = ws_dash.cell(row=end_row, column=14, value=f"=SUM(N{start_row}:N{end_row-1})")
+    if num_months > 0:
+        format_qty_cell(ws_dash.cell(row=end_row, column=3, value=f"=SUM(C{start_row}:C{end_row-1})"))
+        format_qty_cell(ws_dash.cell(row=end_row, column=4, value=f"=SUM(D{start_row}:D{end_row-1})"))
+        format_qty_cell(ws_dash.cell(row=end_row, column=5, value=f"=SUM(E{start_row}:E{end_row-1})"))
+        
+        format_currency_cell(ws_dash.cell(row=end_row, column=6, value=f"=SUM(F{start_row}:F{end_row-1})"))
+        format_currency_cell(ws_dash.cell(row=end_row, column=7, value=f"=SUM(G{start_row}:G{end_row-1})"))
+        format_currency_cell(ws_dash.cell(row=end_row, column=8, value=f"=SUM(H{start_row}:H{end_row-1})"))
+        
+        ws_dash.cell(row=end_row, column=9, value="")
+        format_currency_cell(ws_dash.cell(row=end_row, column=10, value=f"=SUM(J{start_row}:J{end_row-1})"))
+        format_currency_cell(ws_dash.cell(row=end_row, column=11, value=f"=SUM(K{start_row}:K{end_row-1})"))
+        format_currency_cell(ws_dash.cell(row=end_row, column=12, value=f"=SUM(L{start_row}:L{end_row-1})"))
+        format_currency_cell(ws_dash.cell(row=end_row, column=13, value=f"=SUM(M{start_row}:M{end_row-1})"))
+        t_net = ws_dash.cell(row=end_row, column=14, value=f"=SUM(N{start_row}:N{end_row-1})")
+    else:
+        for col_q in (3, 4, 5):
+            format_qty_cell(ws_dash.cell(row=end_row, column=col_q, value=0.0))
+        for col_c in (6, 7, 8, 10, 11, 12, 13):
+            format_currency_cell(ws_dash.cell(row=end_row, column=col_c, value=0.0))
+        ws_dash.cell(row=end_row, column=9, value="")
+        t_net = ws_dash.cell(row=end_row, column=14, value=0.0)
     format_currency_cell(t_net)
     t_net.font = Font(name='Segoe UI', size=11, bold=True, color='2F855A')
     t_net.fill = SUCCESS_FILL
@@ -1060,7 +1098,7 @@ def generate_reconciliation_workbook(engine, output_path='/Users/sparshmehta/.ge
     # -------------------------------------------------------------
     # SHEET 2: MAIN (HISTORICAL FORMAT)
     # -------------------------------------------------------------
-    add_historical_main_sheet(wb, engine)
+    add_historical_main_sheet(wb, engine, firm_meta=fmeta)
 
     # -------------------------------------------------------------
     # SHEET 2: BILL-WISE BREAKDOWN & LINKED CN IDS
@@ -1258,23 +1296,27 @@ def generate_reconciliation_workbook(engine, output_path='/Users/sparshmehta/.ge
         cd_row += 1
 
     # Total CD row
-    ws_cd.cell(row=cd_row, column=1, value="TOTAL (FY 2026–27)").font = FONT_BOLD
-    format_currency_cell(ws_cd.cell(row=cd_row, column=4, value=f"=SUM(D2:D{cd_row-1})"))
-    format_currency_cell(ws_cd.cell(row=cd_row, column=6, value=f"=SUM(F2:F{cd_row-1})"))
-    
-    t_basex = ws_cd.cell(row=cd_row, column=7, value=f"=SUM(G2:G{cd_row-1})")
+    ws_cd.cell(row=cd_row, column=1, value=f"TOTAL ({fy_label})").font = FONT_BOLD
+    if cd_row > 2:
+        format_currency_cell(ws_cd.cell(row=cd_row, column=4, value=f"=SUM(D2:D{cd_row-1})"))
+        format_currency_cell(ws_cd.cell(row=cd_row, column=6, value=f"=SUM(F2:F{cd_row-1})"))
+        t_basex = ws_cd.cell(row=cd_row, column=7, value=f"=SUM(G2:G{cd_row-1})")
+        t_elig = ws_cd.cell(row=cd_row, column=12, value=f"=SUM(L2:L{cd_row-1})")
+        t_rcvd = ws_cd.cell(row=cd_row, column=14, value=f"=SUM(N2:N{cd_row-1})")
+        t_cd = ws_cd.cell(row=cd_row, column=15, value=f"=SUM(O2:O{cd_row-1})")
+    else:
+        format_currency_cell(ws_cd.cell(row=cd_row, column=4, value=0.0))
+        format_currency_cell(ws_cd.cell(row=cd_row, column=6, value=0.0))
+        t_basex = ws_cd.cell(row=cd_row, column=7, value=0.0)
+        t_elig = ws_cd.cell(row=cd_row, column=12, value=0.0)
+        t_rcvd = ws_cd.cell(row=cd_row, column=14, value=0.0)
+        t_cd = ws_cd.cell(row=cd_row, column=15, value=0.0)
     format_currency_cell(t_basex)
     t_basex.font = FONT_BOLD
-    
-    t_elig = ws_cd.cell(row=cd_row, column=12, value=f"=SUM(L2:L{cd_row-1})")
     format_currency_cell(t_elig)
     t_elig.font = FONT_BOLD
-    
-    t_rcvd = ws_cd.cell(row=cd_row, column=14, value=f"=SUM(N2:N{cd_row-1})")
     format_currency_cell(t_rcvd)
     t_rcvd.font = Font(name='Segoe UI', size=11, bold=True, color='2F855A')
-    
-    t_cd = ws_cd.cell(row=cd_row, column=15, value=f"=SUM(O2:O{cd_row-1})")
     format_currency_cell(t_cd)
     t_cd.font = Font(name='Segoe UI', size=11, bold=True, color='C53030')
     t_cd.fill = PENDING_FILL
@@ -1306,17 +1348,26 @@ def generate_reconciliation_workbook(engine, output_path='/Users/sparshmehta/.ge
         c.alignment = Alignment(horizontal='center', vertical='center')
         c.border = THIN_BORDER
         
-    tonnage_records = [
-        # FY 2025-26 Annual Tonnage Settlement (from user Excel & Ledger 30/01/2026)
-        ("FY 2024–25 / 2025 Annual", "30-01-2026", "4588832", "Float discount 0.5 Rs on Ton 58.3 for year 2025", "58.30 Tons", "₹0.50/kg (₹500/ton)", 14275.00, "SETTLED (FY25-26)"),
-        ("FY 2024–25 / 2025 Annual", "30-01-2026", "4588835", "Mirror Ton 76.7 Rs 1 discount for year 2025", "76.70 Tons", "₹1.00/kg (₹1000/ton)", 37561.00, "SETTLED (FY25-26)"),
-        ("FY 2024–25 / 2025 Annual", "30-01-2026", "4588838", "Float discount 0.5 Rs on Ton 58.3 for year 2025", "58.30 Tons", "₹0.50/kg (₹500/ton)", 14275.00, "SETTLED (FY25-26)"),
-        ("FY 2024–25 / 2025 Annual", "30-01-2026", "4588841", "Mirror Ton 76.7 Rs 1 discount for year 2025", "76.70 Tons", "₹1.00/kg (₹1000/ton)", 37561.00, "SETTLED (FY25-26)"),
-        # FY 2026-27 Quarterly Tonnage ARDs
-        ("FY 2025–26 Q4 (Jan–Mar)", "10-04-2026", "2026600000447", "MIRROR JAN-MAR26 QTRLY ARD", "Jan-Mar 26 Q4 Tonnage", "QTR Booster", 11998.00, "SETTLED (FY26-27)"),
-        ("FY 2026–27 Q1 (Apr–Jun)", "16-07-2026", "2026600005291", "QTR FCL ARD APR-JUN26 (Float Clear)", "Apr-Jun 26 Q1 Tonnage", "QTR Booster", 14200.00, "SETTLED (FY26-27)"),
-        ("FY 2026–27 Q1 (Apr–Jun)", "16-07-2026", "2026600005413", "QTR MIRROR ARD APR-JUN26 (Mirror)", "Apr-Jun 26 Q1 Tonnage", "QTR Booster", 19354.00, "SETTLED (FY26-27)"),
-    ]
+    tonnage_records = []
+    if is_primary:
+        tonnage_records.extend([
+            ("FY 2024–25 / 2025 Annual", "30-01-2026", "4588832", "Float discount 0.5 Rs on Ton 58.3 for year 2025", "58.30 Tons", "₹0.50/kg (₹500/ton)", 14275.00, "SETTLED (FY25-26)"),
+            ("FY 2024–25 / 2025 Annual", "30-01-2026", "4588835", "Mirror Ton 76.7 Rs 1 discount for year 2025", "76.70 Tons", "₹1.00/kg (₹1000/ton)", 37561.00, "SETTLED (FY25-26)"),
+            ("FY 2024–25 / 2025 Annual", "30-01-2026", "4588838", "Float discount 0.5 Rs on Ton 58.3 for year 2025", "58.30 Tons", "₹0.50/kg (₹500/ton)", 14275.00, "SETTLED (FY25-26)"),
+            ("FY 2024–25 / 2025 Annual", "30-01-2026", "4588841", "Mirror Ton 76.7 Rs 1 discount for year 2025", "76.70 Tons", "₹1.00/kg (₹1000/ton)", 37561.00, "SETTLED (FY25-26)"),
+        ])
+    ton_info = engine.get_tonnage_incentives()
+    for t_item in ton_info.get('items', []):
+        tonnage_records.append((
+            t_item.get('scope', '-'),
+            t_item.get('dt', '-'),
+            t_item.get('doc', '-'),
+            t_item.get('desc', '-'),
+            t_item.get('ton', '-'),
+            t_item.get('rate', '-'),
+            float(t_item.get('amt', 0.0)),
+            t_item.get('st', 'SETTLED'),
+        ))
     
     t_row = 5
     for sc, dt, doc, desc, ton, r_inc, amt, st in tonnage_records:
@@ -1339,7 +1390,8 @@ def generate_reconciliation_workbook(engine, output_path='/Users/sparshmehta/.ge
     # Total Tonnage row
     ws_ton.cell(row=t_row, column=1, value="TOTAL TONNAGE INCENTIVES RECEIVED").font = FONT_BOLD
     ws_ton.merge_cells(f"A{t_row}:F{t_row}")
-    format_currency_cell(ws_ton.cell(row=t_row, column=7, value=f"=SUM(G5:G{t_row-1})"))
+    ton_total_val = f"=SUM(G5:G{t_row-1})" if t_row > 5 else 0.0
+    format_currency_cell(ws_ton.cell(row=t_row, column=7, value=ton_total_val))
     ws_ton.cell(row=t_row, column=7).font = Font(name='Segoe UI', size=11, bold=True, color='2F855A')
     ws_ton.cell(row=t_row, column=7).fill = SUCCESS_FILL
     for col_i in range(1, len(headers_ton) + 1):
@@ -1352,9 +1404,12 @@ def generate_reconciliation_workbook(engine, output_path='/Users/sparshmehta/.ge
     ws_led = wb.create_sheet(title='GGL Ledger FY 26-27')
     ws_led.views.sheetView[0].showGridLines = True
     
-    ws_led['A1'] = "GUJARAT GUARDIAN LIMITED — STATEMENT OF ACCOUNT (FY 2026–27)"
+    ws_led['A1'] = f"GUJARAT GUARDIAN LIMITED — STATEMENT OF ACCOUNT ({fy_label})"
     ws_led['A1'].font = FONT_TITLE
-    ws_led['A2'] = "Customer No: 2201046 | MEHTA IMPEX | Period: 01-04-2026 To 16-09-2026"
+    entries_26 = (engine.ledger.get('entries') if engine.ledger else []) or []
+    led_period = (engine.ledger.get('period') if engine.ledger else '') or (f"{entries_26[0].get('date')} To {entries_26[-1].get('date')}" if entries_26 else fy_label)
+    led_cust_label = f"Customer No: {cust_no} | " if cust_no else ""
+    ws_led['A2'] = f"{led_cust_label}{firm_name.upper()} | Period: {led_period}"
     ws_led['A2'].font = Font(name='Segoe UI', size=10, italic=True, color='4A5568')
     
     ledger_headers = ["Date", "Type", "Document No.", "Debit Amt (₹)", "Credit Amt (₹)", "Balance (₹)", "Remarks"]
@@ -1367,7 +1422,6 @@ def generate_reconciliation_workbook(engine, output_path='/Users/sparshmehta/.ge
         c.alignment = Alignment(horizontal='center', vertical='center')
         c.border = THIN_BORDER
         
-    entries_26 = (engine.ledger.get('entries') if engine.ledger else []) or []
     curr_l = 5
     for l in entries_26:
         ws_led.row_dimensions[curr_l].height = 20
@@ -1386,37 +1440,24 @@ def generate_reconciliation_workbook(engine, output_path='/Users/sparshmehta/.ge
             ws_led.cell(row=curr_l, column=col_i).border = THIN_BORDER
         curr_l += 1
 
-    # Closing Balance Highlight Row
-    ws_led.cell(row=curr_l, column=1, value="CLOSING BALANCE AS ON 16-09-2026:").font = FONT_TITLE
+    # Closing Balance Highlight Row (Dynamic per firm & statement)
+    closing_bal_val = float(engine.ledger.get('closing_balance', 0.0)) if engine.ledger else 0.0
+    last_dt_disp = entries_26[-1].get('date') if entries_26 else datetime.now().strftime('%d-%m-%Y')
+    ws_led.cell(row=curr_l, column=1, value=f"CLOSING BALANCE AS ON {last_dt_disp}:").font = FONT_TITLE
     ws_led.merge_cells(f"A{curr_l}:E{curr_l}")
-    c_close = ws_led.cell(row=curr_l, column=6, value=-318315.72)
+    c_close = ws_led.cell(row=curr_l, column=6, value=closing_bal_val)
     format_currency_cell(c_close)
-    c_close.font = Font(name='Segoe UI', size=13, bold=True, color='2F855A')
-    c_close.fill = SUCCESS_FILL
-    ws_led.cell(row=curr_l, column=7, value="CREDIT BALANCE (GGL OWES MEHTA IMPEX)").font = FONT_BOLD
+    c_close.font = Font(name='Segoe UI', size=13, bold=True, color='2F855A' if closing_bal_val <= 0 else 'C53030')
+    c_close.fill = SUCCESS_FILL if closing_bal_val <= 0 else PENDING_FILL
+    cb_desc = f"CREDIT BALANCE (GGL OWES {firm_name.upper()})" if closing_bal_val < 0 else ("BALANCED (ZERO)" if closing_bal_val == 0 else f"DEBIT BALANCE ({firm_name.upper()} OWES GGL)")
+    ws_led.cell(row=curr_l, column=7, value=cb_desc).font = FONT_BOLD
     for col_i in range(1, len(ledger_headers) + 1):
         ws_led.cell(row=curr_l, column=col_i).border = DOUBLE_BOTTOM_BORDER
     auto_fit_columns(ws_led)
 
     # -------------------------------------------------------------
-    # SHEET 6: GGL OFFICIAL STATEMENT OF ACCOUNT (FY 2025-26)
+    # SHEET 6: GGL OFFICIAL STATEMENT OF ACCOUNT (FY 2025-26) - Only when historical 25-26 data exists for this firm!
     # -------------------------------------------------------------
-    ws_led25 = wb.create_sheet(title='GGL Ledger FY 25-26')
-    ws_led25.views.sheetView[0].showGridLines = True
-    
-    ws_led25['A1'] = "GUJARAT GUARDIAN LIMITED — STATEMENT OF ACCOUNT (FY 2025–26)"
-    ws_led25['A1'].font = FONT_TITLE
-    ws_led25['A2'] = "Customer No: D5010928 | MEHTA IMPEX | Period: 01-04-2025 To 31-03-2026"
-    ws_led25['A2'].font = Font(name='Segoe UI', size=10, italic=True, color='4A5568')
-    
-    l_row25 = 4
-    for c_i, h in enumerate(ledger_headers, start=1):
-        c = ws_led25.cell(row=l_row25, column=c_i, value=h)
-        c.fill = HEADER_FILL
-        c.font = FONT_HEADER
-        c.alignment = Alignment(horizontal='center', vertical='center')
-        c.border = THIN_BORDER
-        
     entries_25 = []
     if os.path.exists(engine.data_file):
         try:
@@ -1426,35 +1467,51 @@ def generate_reconciliation_workbook(engine, output_path='/Users/sparshmehta/.ge
         except:
             pass
 
-    curr_25 = 5
-    for l in entries_25:
-        ws_led25.row_dimensions[curr_25].height = 20
-        ws_led25.cell(row=curr_25, column=1, value=l.get('date')).alignment = Alignment(horizontal='center')
-        ws_led25.cell(row=curr_25, column=2, value=l.get('type')).alignment = Alignment(horizontal='center')
-        ws_led25.cell(row=curr_25, column=3, value=l.get('doc_no')).alignment = Alignment(horizontal='center')
-        format_currency_cell(ws_led25.cell(row=curr_25, column=4, value=l.get('dr')))
-        format_currency_cell(ws_led25.cell(row=curr_25, column=5, value=l.get('cr')))
-        c_bal = ws_led25.cell(row=curr_25, column=6, value=l.get('balance'))
-        format_currency_cell(c_bal)
-        c_bal.font = FONT_BOLD
-        if (l.get('balance') or 0) < 0:
-            c_bal.fill = SUCCESS_FILL
-        ws_led25.cell(row=curr_25, column=7, value=l.get('remarks'))
-        for col_i in range(1, len(ledger_headers) + 1):
-            ws_led25.cell(row=curr_25, column=col_i).border = THIN_BORDER
-        curr_25 += 1
+    if entries_25:
+        ws_led25 = wb.create_sheet(title='GGL Ledger FY 25-26')
+        ws_led25.views.sheetView[0].showGridLines = True
+        
+        ws_led25['A1'] = "GUJARAT GUARDIAN LIMITED — STATEMENT OF ACCOUNT (FY 2025–26)"
+        ws_led25['A1'].font = FONT_TITLE
+        ws_led25['A2'] = f"Customer No: D5010928 | {firm_name.upper()} | Period: 01-04-2025 To 31-03-2026"
+        ws_led25['A2'].font = Font(name='Segoe UI', size=10, italic=True, color='4A5568')
+        
+        l_row25 = 4
+        for c_i, h in enumerate(ledger_headers, start=1):
+            c = ws_led25.cell(row=l_row25, column=c_i, value=h)
+            c.fill = HEADER_FILL
+            c.font = FONT_HEADER
+            c.alignment = Alignment(horizontal='center', vertical='center')
+            c.border = THIN_BORDER
 
-    # Closing Balance Highlight Row for FY 25-26
-    ws_led25.cell(row=curr_25, column=1, value="CLOSING BALANCE AS ON 31-03-2026:").font = FONT_TITLE
-    ws_led25.merge_cells(f"A{curr_25}:E{curr_25}")
-    c_close25 = ws_led25.cell(row=curr_25, column=6, value=-113604.00)
-    format_currency_cell(c_close25)
-    c_close25.font = Font(name='Segoe UI', size=13, bold=True, color='2F855A')
-    c_close25.fill = SUCCESS_FILL
-    ws_led25.cell(row=curr_25, column=7, value="CARRIED FORWARD TO FY 2026-27 OPENING BALANCE").font = FONT_BOLD
-    for col_i in range(1, len(ledger_headers) + 1):
-        ws_led25.cell(row=curr_25, column=col_i).border = DOUBLE_BOTTOM_BORDER
-    auto_fit_columns(ws_led25)
+        curr_25 = 5
+        for l in entries_25:
+            ws_led25.row_dimensions[curr_25].height = 20
+            ws_led25.cell(row=curr_25, column=1, value=l.get('date')).alignment = Alignment(horizontal='center')
+            ws_led25.cell(row=curr_25, column=2, value=l.get('type')).alignment = Alignment(horizontal='center')
+            ws_led25.cell(row=curr_25, column=3, value=l.get('doc_no')).alignment = Alignment(horizontal='center')
+            format_currency_cell(ws_led25.cell(row=curr_25, column=4, value=l.get('dr')))
+            format_currency_cell(ws_led25.cell(row=curr_25, column=5, value=l.get('cr')))
+            c_bal = ws_led25.cell(row=curr_25, column=6, value=l.get('balance'))
+            format_currency_cell(c_bal)
+            c_bal.font = FONT_BOLD
+            if (l.get('balance') or 0) < 0:
+                c_bal.fill = SUCCESS_FILL
+            ws_led25.cell(row=curr_25, column=7, value=l.get('remarks'))
+            for col_i in range(1, len(ledger_headers) + 1):
+                ws_led25.cell(row=curr_25, column=col_i).border = THIN_BORDER
+            curr_25 += 1
+
+        ws_led25.cell(row=curr_25, column=1, value="CLOSING BALANCE AS ON 31-03-2026:").font = FONT_TITLE
+        ws_led25.merge_cells(f"A{curr_25}:E{curr_25}")
+        c_close25 = ws_led25.cell(row=curr_25, column=6, value=-113604.00)
+        format_currency_cell(c_close25)
+        c_close25.font = Font(name='Segoe UI', size=13, bold=True, color='2F855A')
+        c_close25.fill = SUCCESS_FILL
+        ws_led25.cell(row=curr_25, column=7, value="CARRIED FORWARD TO FY 2026-27 OPENING BALANCE").font = FONT_BOLD
+        for col_i in range(1, len(ledger_headers) + 1):
+            ws_led25.cell(row=curr_25, column=col_i).border = DOUBLE_BOTTOM_BORDER
+        auto_fit_columns(ws_led25)
 
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     wb.save(output_path)

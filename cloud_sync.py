@@ -102,8 +102,18 @@ class CloudDataSync:
                         if len(parts) < 2 or not parts[1]:
                             continue
                         rel_path = parts[1].lstrip('/')
-                        # Restore tracked data files only
-                        if rel_path not in ('recon_state.json', 'audit_log.json', 'users.json', 'sessions.json') and not rel_path.startswith('pdf_store/'):
+                        # Restore primary firm files, tenant registry, and isolated tenant data directories
+                        is_root_data = rel_path in ('recon_state.json', 'audit_log.json', 'users.json', 'sessions.json', 'firms.json') or rel_path.startswith('pdf_store/')
+                        is_tenant_data = (
+                            rel_path.startswith('tenants/')
+                            and '/uploads/' not in rel_path
+                            and (
+                                rel_path.endswith('/recon_state.json')
+                                or rel_path.endswith('/audit_log.json')
+                                or '/pdf_store/' in rel_path
+                            )
+                        )
+                        if not is_root_data and not is_tenant_data:
                             continue
                         dest_path = os.path.realpath(os.path.join(real_data_dir, rel_path))
                         if os.path.commonpath([real_data_dir, dest_path]) != real_data_dir:

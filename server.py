@@ -1,5 +1,6 @@
 import os
 import sys
+import html as html_lib
 import json
 import shutil
 import hashlib
@@ -26,6 +27,7 @@ from pdf_report_generator import generate_monthly_claim_pdf
 from auth import AuthManager, ROLES
 from audit_log import AuditLogger
 from cloud_sync import CloudDataSync
+from tenants import TenantManager, PRIMARY_FIRM_ID, normalize_firm_id
 
 PORT = int(os.environ.get('PORT', 8085))
 DATA_DIR = os.environ.get('DATA_DIR', os.path.join(BASE_DIR, 'data'))
@@ -43,15 +45,57 @@ if cloud_sync.is_enabled():
     ok_pull, pull_msg = cloud_sync.pull_on_startup(DATA_DIR)
     print(f"[CloudSync startup] ok={ok_pull}: {pull_msg}")
 
-engine = ReconEngine(data_file=os.path.join(DATA_DIR, 'recon_state.json'))
+tenant_manager = TenantManager(DATA_DIR)
 auth_manager = AuthManager(DATA_DIR)
-audit_logger = AuditLogger(DATA_DIR)
-_mutation_lock = threading.Lock()
-try:
-    if any(inv.get('rates_assumed') for inv in engine.invoices.values()):
-        generate_reconciliation_workbook(engine, EXCEL_PATH)
-except Exception as _ex:
-    print(f"[Startup Excel refresh] {_ex}")
+
+_tenant_ctx_lock = threading.RLock()
+_tenant_contexts = {}
+
+
+def get_tenant_context(firm_id: str = PRIMARY_FIRM_ID):
+    fid = normalize_firm_id(firm_id) or PRIMARY_FIRM_ID
+    meta = tenant_manager.get_firm(fid)
+    if not meta:
+        return None
+    with _tenant_ctx_lock:
+        ctx = _tenant_contexts.get(fid)
+        if ctx is None:
+            tdir = tenant_manager.ensure_tenant_storage(fid)
+            t_upload = os.path.join(tdir, 'uploads')
+            t_pdf = os.path.join(tdir, 'pdf_store')
+            t_excel = EXCEL_PATH if fid == PRIMARY_FIRM_ID else os.path.join(tdir, 'GGL_Master_Reconciliation.xlsx')
+            t_claim = os.path.join(tdir, 'GGL_Rate_Difference_Claim_Report_FY26-27.pdf')
+            t_engine = ReconEngine(data_file=os.path.join(tdir, 'recon_state.json'), firm_id=fid)
+            t_audit = AuditLogger(tdir)
+            t_lock = threading.RLock()
+            try:
+                if any(inv.get('rates_assumed') for inv in t_engine.invoices.values()):
+                    generate_reconciliation_workbook(t_engine, t_excel, firm_meta=meta)
+            except Exception as _ex:
+                print(f"[Tenant {fid} Excel refresh] {_ex}")
+            ctx = {
+                'firm_id': fid,
+                'meta': meta,
+                'data_dir': tdir,
+                'upload_dir': t_upload,
+                'pdf_store_dir': t_pdf,
+                'excel_path': t_excel,
+                'claim_pdf_path': t_claim,
+                'engine': t_engine,
+                'audit_logger': t_audit,
+                'mutation_lock': t_lock,
+                'sync_prefix': tenant_manager.get_tenant_sync_prefix(fid),
+            }
+            _tenant_contexts[fid] = ctx
+        else:
+            ctx['meta'] = meta
+        return ctx
+
+
+PRIMARY_CTX = get_tenant_context(PRIMARY_FIRM_ID)
+engine = PRIMARY_CTX['engine']
+audit_logger = PRIMARY_CTX['audit_logger']
+_mutation_lock = PRIMARY_CTX['mutation_lock']
 
 MAX_JSON_BYTES = 1 * 1024 * 1024      # 1 MB max JSON payload
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024   # 25 MB max PDF upload
@@ -492,7 +536,7 @@ LOGIN_HTML = """<!DOCTYPE html>
           <div class="shield-badge">🛡️</div>
           <div>
             <div class="brand-name">GGL-Recon</div>
-            <div class="brand-tag">Mehta Impex • ModiGuard®</div>
+            <div class="brand-tag">__LOGIN_BRAND_TAG__</div>
           </div>
         </div>
         <h2 class="hero-title">Rate Difference &amp; Supplier Ledger Audit</h2>
@@ -526,7 +570,7 @@ LOGIN_HTML = """<!DOCTYPE html>
       </div>
 
       <div class="brand-bottom">
-        <span>GGL Reconciliation Portal</span>
+        <span>__LOGIN_PORTAL_SUB__</span>
         <span class="live-badge"><span class="live-dot"></span> PROTECTED SESSION</span>
       </div>
     </section>
@@ -534,13 +578,14 @@ LOGIN_HTML = """<!DOCTYPE html>
     <section class="form-panel">
       <div class="form-header">
         <span class="form-eyebrow">Authorized Access Only</span>
-        <h1>Welcome Back</h1>
-        <p>Sign in with your Login ID &amp; Password to open the workspace.</p>
+        <h1>__LOGIN_HEADING__</h1>
+        <p>__LOGIN_SUBTITLE__</p>
       </div>
 
       <div id="error-box" class="error-box" role="alert"></div>
 
       <form id="login-form" onsubmit="handleLogin(event)">
+        __LOGIN_FIRM_INPUT__
         <div class="form-group">
           <label for="username"><span>Login ID</span></label>
           <div class="input-wrap">
@@ -621,12 +666,14 @@ LOGIN_HTML = """<!DOCTYPE html>
       const username = document.getElementById('username').value.trim();
       const password = document.getElementById('password').value;
       const remember = document.getElementById('remember').checked;
+      const firmEl = document.getElementById('firm_id');
+      const firm_id = firmEl ? firmEl.value.trim() : '';
 
       try {
         const res = await fetch('/api/login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username, password, remember })
+          body: JSON.stringify({ username, password, remember, firm_id })
         });
         const data = await res.json();
         if (data.success) {
@@ -1653,10 +1700,10 @@ HTML_CONTENT = """<!DOCTYPE html>
           <div class="live-pill"><span class="live-dot"></span> LIVE VERIFIED</div>
         </div>
         <p>
-          <span>Mehta Impex</span> 
-          <span class="brand-pill">GGL ModiGuard®</span> 
-          <span class="brand-pill">FY 2026–27</span>
-          <span style="color:var(--text-dim);">• Official Supplier Account Audit & Reconciliation</span>
+          <span id="firm-brand-name">Mehta Impex</span> 
+          <span class="brand-pill" id="firm-accent-pill">GGL ModiGuard®</span> 
+          <span class="brand-pill" id="firm-fy-pill">FY 2026–27</span>
+          <span id="firm-subtitle-sep" style="color:var(--text-dim);">• Official Supplier Account Audit &amp; Reconciliation</span>
         </p>
       </div>
       <div class="header-actions">
@@ -1665,6 +1712,9 @@ HTML_CONTENT = """<!DOCTYPE html>
           <strong id="user-badge-name" style="color:var(--text);">User</strong>
           <span id="user-role-tag" class="badge badge-info" style="font-size:10px; padding:2px 7px;">ROLE</span>
         </div>
+        <button id="btn-manage-firms" class="btn" style="display:none; background:linear-gradient(135deg, rgba(16,185,129,0.16), rgba(56,189,248,0.14)); color:var(--success); border:1px solid rgba(52,211,153,0.4);" onclick="switchTab('firms')" title="Manage Multi-Tenant SaaS Client Firms">
+          <span>🏢</span> Firms SaaS
+        </button>
         <button id="btn-manage-users" class="btn" style="display:none; background:var(--surface); color:var(--text); border:1px solid var(--border);" onclick="switchTab('users')" title="Manage Users & Roles (RBAC)">
           <span>👥</span> Users & Roles
         </button>
@@ -1696,8 +1746,8 @@ HTML_CONTENT = """<!DOCTYPE html>
           <span id="audit-icon" style="font-size:24px;">🛡️</span>
         </div>
         <div>
-          <div class="audit-title" id="audit-headline">100% Double-Checked Safety Audit Passed</div>
-          <div class="audit-desc" id="audit-subtext">Zero duplicate CN allocations. F&E CN #3242 bound strictly to May (#1303). F&E CN #6041 strictly in June (#2138). All dispatch calculations verified.</div>
+          <div class="audit-title" id="audit-headline">Loading Safety Audit...</div>
+          <div class="audit-desc" id="audit-subtext">Verifying dispatch calculations, Credit Notes, and GGL Statement ledger alignment.</div>
         </div>
       </div>
       <div class="audit-stats">
@@ -1781,7 +1831,7 @@ HTML_CONTENT = """<!DOCTYPE html>
         <div class="kpi-tag" style="color:var(--success);">Supplier Ledger</div>
         <div class="kpi-title" style="color:var(--success);">📑 GGL STATEMENT ADVANCE BALANCE</div>
         <div class="kpi-value" id="kpi-ledger-bal" style="color:var(--success);">₹0.00</div>
-        <div class="kpi-subtext">Official closing credit in Mehta Impex's favor</div>
+        <div class="kpi-subtext" id="kpi-ledger-firm-sub">Official closing credit in your firm's favor</div>
       </div>
     </div>
 
@@ -1827,6 +1877,7 @@ HTML_CONTENT = """<!DOCTYPE html>
       <button class="tab-btn" onclick="switchTab('ggl-ledger', this)">📑 GGL Official Statement (FY 2026–27)</button>
       <button class="tab-btn" id="tab-btn-users" style="display:none;" onclick="switchTab('users', this)">👥 Users &amp; RBAC</button>
       <button class="tab-btn" id="tab-btn-audit-log" style="display:none;" onclick="switchTab('audit-log', this)">📜 Change Audit Log</button>
+      <button class="tab-btn" id="tab-btn-firms" style="display:none;" onclick="switchTab('firms', this)">🏢 SaaS Firms</button>
       <button class="tab-btn" id="tab-btn-account" onclick="switchTab('account', this)">🔑 Password &amp; Security</button>
     </div>
 
@@ -1956,9 +2007,9 @@ HTML_CONTENT = """<!DOCTYPE html>
     <!-- Tab 5: GGL Official Statement -->
     <div id="tab-ggl-ledger" class="section-card" style="display:none;">
       <div class="section-header">
-        <div class="section-title">📑 Gujarat Guardian Limited — Official Statement of Account (FY 2026–27)</div>
+        <div class="section-title" id="ledger-tab-title">📑 Gujarat Guardian Limited — Official Statement of Account (FY 2026–27)</div>
         <div class="section-actions">
-          <a href="/api/view-pdf?doc=GGL_LEDGER_26_27" target="_blank" class="pdf-pill" style="font-size:12px; padding:6px 12px; text-decoration:none;">
+          <a id="btn-view-ledger-pdf" href="/api/view-pdf?doc=GGL_LEDGER_26_27" target="_blank" class="pdf-pill" style="font-size:12px; padding:6px 12px; text-decoration:none;">
             📄 View Official Statement (PDF) ↗
           </a>
         </div>
@@ -2254,6 +2305,76 @@ HTML_CONTENT = """<!DOCTYPE html>
       </div>
     </div>
 
+    <!-- Tab 9: Platform Owner SaaS Multi-Firm Management (Primary Owner Only) -->
+    <div id="tab-firms" class="section-card" style="display:none;">
+      <div class="section-header">
+        <div>
+          <div class="section-title">🏢 Multi-Tenant SaaS Client Firms &amp; Isolated Workspaces</div>
+          <div style="font-size:11.5px; color:var(--text-muted); margin-top:4px;">Onboard external firms cleanly. Every client firm gets its own branded portal URL, separate logins, isolated PDF/Excel storage, and zero access to Mehta Impex or other clients' data.</div>
+        </div>
+        <div class="section-actions">
+          <button class="btn btn-primary-sm" onclick="loadFirmsTable()">🔄 Refresh Firms</button>
+        </div>
+      </div>
+      <div style="padding: 20px;">
+        <div id="firms-msg" style="display:none; padding:10px 14px; border-radius:10px; font-size:12.5px; font-weight:700; margin-bottom:16px;"></div>
+
+        <!-- Onboard New SaaS Client Firm -->
+        <div style="background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:16px; margin-bottom:18px;">
+          <div style="font-size:13px; font-weight:800; margin-bottom:12px; color:var(--text);">➕ Onboard New SaaS Client Firm (Isolated Dashboard + Login)</div>
+          <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:12px; align-items:end;">
+            <div>
+              <label style="display:block; font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:5px;">FIRM DISPLAY NAME</label>
+              <input type="text" id="newFirmName" class="rate-input" style="width:100%; text-align:left; padding:9px 11px;" placeholder="e.g. Company XYZ" oninput="autoSlugFirmId()">
+            </div>
+            <div>
+              <label style="display:block; font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:5px;">FIRM ID (PORTAL SLUG)</label>
+              <input type="text" id="newFirmId" class="rate-input" style="width:100%; text-align:left; padding:9px 11px;" placeholder="e.g. company_xyz">
+            </div>
+            <div>
+              <label style="display:block; font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:5px;">LOCATION / TAGLINE</label>
+              <input type="text" id="newFirmTagline" class="rate-input" style="width:100%; text-align:left; padding:9px 11px;" placeholder="e.g. Glass Distributor | Ahmedabad">
+            </div>
+            <div>
+              <label style="display:block; font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:5px;">GGL CUSTOMER NO. (OPTIONAL)</label>
+              <input type="text" id="newFirmCustNo" class="rate-input" style="width:100%; text-align:left; padding:9px 11px;" placeholder="Auto-filled on 1st statement">
+            </div>
+            <div>
+              <label style="display:block; font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:5px;">FIRM ADMIN LOGIN ID</label>
+              <input type="text" id="newFirmAdminUser" class="rate-input" style="width:100%; text-align:left; padding:9px 11px;" placeholder="e.g. admin or xyz_admin">
+            </div>
+            <div>
+              <label style="display:block; font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:5px;">FIRM ADMIN PASSWORD</label>
+              <input type="password" id="newFirmAdminPwd" class="rate-input" style="width:100%; text-align:left; padding:9px 11px;" placeholder="Min 4 chars">
+            </div>
+            <div>
+              <button class="btn btn-download" style="width:100%; justify-content:center;" onclick="createSaaSFirm()">🚀 Create Firm &amp; Login</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Existing SaaS Firms Table -->
+        <div class="table-container" style="border:1px solid var(--border); border-radius:12px;">
+          <table style="min-width:920px;">
+            <thead>
+              <tr>
+                <th>Firm Name &amp; Tagline</th>
+                <th>Firm ID</th>
+                <th>Customer No.</th>
+                <th class="center">Users / Docs</th>
+                <th>Dedicated Login URL</th>
+                <th class="center">Status</th>
+                <th class="center">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="firms-tbody">
+              <tr><td colspan="7" class="center">Loading SaaS firms...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
   </div>
 
   <!-- Rate Modal -->
@@ -2383,6 +2504,15 @@ HTML_CONTENT = """<!DOCTYPE html>
     function isAdminUser() {
       const u = getCurrentUser();
       return !!(u && u.role === 'admin');
+    }
+
+    function isPlatformOwner() {
+      const u = getCurrentUser();
+      return !!(u && u.role === 'admin' && u.firm_id === 'mehta_impex' && u.is_platform_owner);
+    }
+
+    function getFirmMeta() {
+      return (appState && appState.firm) ? appState.firm : { firm_id: 'mehta_impex', firm_name: 'Mehta Impex', accent_label: 'GGL ModiGuard®', fy_label: 'FY 2026–27' };
     }
 
     function escHtml(str) {
@@ -2518,10 +2648,24 @@ HTML_CONTENT = """<!DOCTYPE html>
     function renderDashboard() {
       if (!appState) return;
 
-      // 0. RBAC User Context & Permissions UI
+      // 0. Firm Branding & RBAC User Context / Permissions UI
       const user = getCurrentUser();
+      const firm = getFirmMeta();
+      const firmName = firm.firm_name || 'Your Firm';
       const canEdit = canEditRates();
       const isAdmin = isAdminUser();
+      const isOwner = isPlatformOwner();
+
+      document.title = `GGL-Recon | ${firmName} — Rate Difference & Ledger Audit`;
+      const fBrandEl = document.getElementById('firm-brand-name');
+      const fAccentEl = document.getElementById('firm-accent-pill');
+      const fFyEl = document.getElementById('firm-fy-pill');
+      const fLedgerSub = document.getElementById('kpi-ledger-firm-sub');
+      if (fBrandEl) fBrandEl.textContent = firmName;
+      if (fAccentEl) fAccentEl.textContent = firm.accent_label || 'GGL ModiGuard®';
+      if (fFyEl) fFyEl.textContent = firm.fy_label || 'FY 2026–27';
+      if (fLedgerSub) fLedgerSub.textContent = `Official closing credit in ${firmName}'s favor`;
+
       if (user) {
         const nameEl = document.getElementById('user-badge-name');
         const roleEl = document.getElementById('user-role-tag');
@@ -2532,6 +2676,16 @@ HTML_CONTENT = """<!DOCTYPE html>
           roleEl.className = 'badge ' + (user.role === 'admin' ? 'badge-success' : (user.role === 'editor' ? 'badge-info' : 'badge-warning'));
         }
         if (iconEl) iconEl.textContent = user.role === 'admin' ? '🛡️' : (user.role === 'editor' ? '✏️' : '👁️');
+        const manageFirmsBtn = document.getElementById('btn-manage-firms');
+        if (manageFirmsBtn) manageFirmsBtn.style.display = isOwner ? 'inline-flex' : 'none';
+        const firmsTabBtn = document.getElementById('tab-btn-firms');
+        if (firmsTabBtn) firmsTabBtn.style.display = isOwner ? 'inline-flex' : 'none';
+        if (!isOwner) {
+          const firmsTab = document.getElementById('tab-firms');
+          if (firmsTab) firmsTab.style.display = 'none';
+          const firmsBody = document.getElementById('firms-tbody');
+          if (firmsBody) firmsBody.innerHTML = '';
+        }
         const manageBtn = document.getElementById('btn-manage-users');
         if (manageBtn) manageBtn.style.display = isAdmin ? 'inline-flex' : 'none';
         const auditBtn = document.getElementById('btn-audit-log');
@@ -2728,9 +2882,18 @@ HTML_CONTENT = """<!DOCTYPE html>
 
         const safety = appState.safety || {};
         const safetyValEl = document.getElementById('audit-safety-val');
+        const invCountTotal = Object.keys(appState.invoices || {}).length;
+        const cnCountTotal = Object.keys(appState.credit_notes || {}).length;
         if (safetyValEl) {
-          safetyValEl.textContent = `${safety.passed_checks || 9} / ${safety.total_checks || 9} PASSED`;
-          safetyValEl.style.color = (safety.status === 'PASSED') ? 'var(--success)' : 'var(--danger)';
+          const totChk = safety.total_checks || 0;
+          const passChk = safety.passed_checks || 0;
+          if (!audit.has_ledger && invCountTotal === 0 && cnCountTotal === 0) {
+            safetyValEl.textContent = 'READY';
+            safetyValEl.style.color = 'var(--primary)';
+          } else {
+            safetyValEl.textContent = `${passChk} / ${totChk} PASSED`;
+            safetyValEl.style.color = (safety.status === 'PASSED') ? 'var(--success)' : 'var(--danger)';
+          }
         }
 
         if (totalInvsEl) {
@@ -2744,7 +2907,14 @@ HTML_CONTENT = """<!DOCTYPE html>
         if (unlistedInvs.length > 0) unlistedParts.push(`${unlistedInvs.length} Invoice(s): ${unlistedInvs.map(u => '#' + escHtml(u.doc_no)).join(', ')}`);
         if (unlistedCns.length > 0) unlistedParts.push(`${unlistedCns.length} Credit Note(s): ${unlistedCns.map(u => '#' + escHtml(u.doc_no)).join(', ')}`);
 
-        if (missingInvs.length > 0 || missingCns.length > 0) {
+        if (!audit.has_ledger && invCountTotal === 0 && cnCountTotal === 0) {
+          if (bannerEl) {
+            bannerEl.style.borderLeftColor = 'var(--primary)';
+            bannerEl.style.background = 'var(--card-bg)';
+          }
+          if (headlineEl) headlineEl.innerHTML = `<span>🛡️ ${escHtml(firmName)} Workspace Ready — Upload Your First GGL PDF</span>`;
+          if (subtextEl) subtextEl.textContent = `This isolated workspace has no records yet. Upload a GGL Tax Invoice, Credit Note, or Official Statement above to start automatic rate difference reconciliation.`;
+        } else if (missingInvs.length > 0 || missingCns.length > 0) {
           if (bannerEl) {
             bannerEl.style.borderLeftColor = 'var(--danger)';
             bannerEl.style.background = 'linear-gradient(180deg, var(--card-bg), var(--danger-bg))';
@@ -2783,7 +2953,11 @@ HTML_CONTENT = """<!DOCTYPE html>
             bannerEl.style.background = 'var(--card-bg)';
           }
           if (headlineEl) headlineEl.innerHTML = `<span>100% Double-Checked Safety Audit Passed — All Calculations Verified</span>`;
-          if (subtextEl) subtextEl.textContent = `Zero duplicate CN allocations. F&E CN #3242 strictly in May (#1303). F&E CN #6041 strictly in June (#2138). All ${totalLedgerInvs} Invoices & ${totalLedgerCns} Credit Notes in GGL Ledger verified.`;
+          if (subtextEl) {
+            subtextEl.textContent = (firm.firm_id === 'mehta_impex')
+              ? `Zero duplicate CN allocations. F&E CN #3242 strictly in May (#1303). F&E CN #6041 strictly in June (#2138). All ${totalLedgerInvs} Invoices & ${totalLedgerCns} Credit Notes in GGL Ledger verified.`
+              : `Zero duplicate CN allocations. All ${totalLedgerInvs} Invoices & ${totalLedgerCns} Credit Notes in ${firmName}'s GGL Ledger verified.`;
+          }
         }
       } catch (errMonthly) {
         console.error('Error in renderDashboard monthly:', errMonthly);
@@ -3177,10 +3351,14 @@ HTML_CONTENT = """<!DOCTYPE html>
             </tr>`;
           });
         }
+        const viewLegBtn = document.getElementById('btn-view-ledger-pdf');
+        if (viewLegBtn) {
+          viewLegBtn.style.display = audit.has_ledger ? 'inline-flex' : 'none';
+        }
         legTbody += `<tr style="background:var(--success-bg); font-weight:800;">
           <td colspan="5" class="bold" style="font-size:13.5px; color:var(--success);">OFFICIAL CLOSING BALANCE IN GGL STATEMENT:</td>
           <td class="num bold" style="font-size:15px; color:var(--success);">${closingBalText}</td>
-          <td style="color:var(--success);">${closingBal < 0 ? 'Advance Credit (GGL Owes Mehta Impex)' : 'Debit Balance'}</td>
+          <td style="color:var(--success);">${closingBal < 0 ? `Advance Credit (GGL Owes ${escHtml(firmName)})` : (closingBal === 0 ? 'Nil / Balanced' : 'Debit Balance')}</td>
         </tr>`;
         const legEl = document.getElementById('ledger-tbody');
         if (legEl) legEl.innerHTML = legTbody;
@@ -3195,7 +3373,7 @@ HTML_CONTENT = """<!DOCTYPE html>
         if (document.getElementById('ton-tab-annual')) document.getElementById('ton-tab-annual').textContent = fmt(ton.annual_total);
         if (document.getElementById('ton-tab-total')) document.getElementById('ton-tab-total').textContent = fmt(ton.total_tonnage);
         if (document.getElementById('ton-tab-desc')) {
-          document.getElementById('ton-tab-desc').innerHTML = `In this financial year, Mehta Impex has received <strong>${ton.items.length} Quarterly ARD Credit Notes</strong> totaling <strong>${fmt(ton.qtr_total)}</strong> based on quarterly tonnage business with GGL. <strong>Annual ARD for FY 2026–27 has not been received yet</strong> (annual incentives are settled by GGL at year-end). These tonnage incentives are tracked in this dedicated section in your favor and are <strong>strictly separated</strong> from monthly invoice overbilling.`;
+          document.getElementById('ton-tab-desc').innerHTML = `In this financial year, <strong>${escHtml(firmName)}</strong> has received <strong>${ton.items.length} Quarterly ARD Credit Notes</strong> totaling <strong>${fmt(ton.qtr_total)}</strong> based on quarterly tonnage business with GGL. <strong>Annual ARD for FY 2026–27 has not been received yet</strong> (annual incentives are settled by GGL at year-end). These tonnage incentives are tracked in this dedicated section in your favor and are <strong>strictly separated</strong> from monthly invoice overbilling.`;
         }
 
         let tonTbody = '';
@@ -3239,9 +3417,13 @@ HTML_CONTENT = """<!DOCTYPE html>
         alert('Only Administrators can access Users & Audit Log.');
         return;
       }
+      if (tab === 'firms' && !isPlatformOwner()) {
+        alert('Only the Platform Owner can access SaaS Firms Manager.');
+        return;
+      }
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
       const tabBtnMap = {
-        'monthly': 0, 'invoices': 1, 'cd': 2, 'tonnage': 3, 'ggl-ledger': 4, 'users': 5, 'audit-log': 6, 'account': 7
+        'monthly': 0, 'invoices': 1, 'cd': 2, 'tonnage': 3, 'ggl-ledger': 4, 'users': 5, 'audit-log': 6, 'firms': 7, 'account': 8
       };
       let target = btn;
       if (!target && typeof event !== 'undefined' && event && event.target) {
@@ -3264,6 +3446,7 @@ HTML_CONTENT = """<!DOCTYPE html>
         'ggl-ledger': document.getElementById('tab-ggl-ledger'),
         'users': document.getElementById('tab-users'),
         'audit-log': document.getElementById('tab-audit-log'),
+        'firms': document.getElementById('tab-firms'),
         'account': document.getElementById('tab-account')
       };
       
@@ -3280,6 +3463,10 @@ HTML_CONTENT = """<!DOCTYPE html>
         loadUsersTable();
       } else if (tab === 'audit-log') {
         loadAuditLogTable();
+      } else if (tab === 'firms') {
+        const fMsg = document.getElementById('firms-msg');
+        if (fMsg) { fMsg.style.display = 'none'; fMsg.textContent = ''; }
+        loadFirmsTable();
       } else if (tab === 'account') {
         const pMsg = document.getElementById('pwd-msg');
         if (pMsg) { pMsg.style.display = 'none'; pMsg.textContent = ''; }
@@ -4081,11 +4268,176 @@ HTML_CONTENT = """<!DOCTYPE html>
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `GGL_Audit_Log_${new Date().toISOString().slice(0,10)}.csv`;
+      const fid = (getFirmMeta().firm_id || 'ggl_recon').replace(/[^a-zA-Z0-9_-]/g, '_');
+      a.download = `${fid}_Audit_Log_${new Date().toISOString().slice(0,10)}.csv`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
+    }
+
+    // ---- SaaS Multi-Firm Management (Platform Owner Only) ----
+    function showFirmsMsg(ok, txt) {
+      const el = document.getElementById('firms-msg');
+      if (!el) return;
+      el.style.display = 'block';
+      el.style.background = ok ? 'rgba(16,185,129,0.14)' : 'rgba(239,68,68,0.14)';
+      el.style.color = ok ? 'var(--success)' : 'var(--danger)';
+      el.style.border = ok ? '1px solid rgba(52,211,153,0.35)' : '1px solid rgba(248,113,113,0.35)';
+      el.textContent = txt;
+    }
+
+    function autoSlugFirmId() {
+      const nm = document.getElementById('newFirmName');
+      const idEl = document.getElementById('newFirmId');
+      if (!nm || !idEl) return;
+      if (!idEl.dataset.touched) {
+        idEl.value = nm.value.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 32);
+      }
+    }
+
+    function copyPortalUrl(path) {
+      const fullUrl = window.location.origin + path;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(fullUrl).then(() => showToast(true, `📋 Copied portal link: ${fullUrl}`));
+      } else {
+        prompt('Copy this Client Firm Login Link:', fullUrl);
+      }
+    }
+
+    async function loadFirmsTable() {
+      if (!isPlatformOwner()) return;
+      const tbody = document.getElementById('firms-tbody');
+      if (!tbody) return;
+      try {
+        const res = await fetch('/api/firms', { cache: 'no-store' });
+        if (res.status === 401) { window.location.href = '/login'; return; }
+        const data = await res.json();
+        if (!data.success) {
+          tbody.innerHTML = `<tr><td colspan="7" class="center" style="color:var(--danger);">${escHtml(data.error)}</td></tr>`;
+          return;
+        }
+        let html = '';
+        (data.firms || []).forEach(f => {
+          const portalPath = f.firm_id === 'mehta_impex' ? '/login' : `/firm/${encodeURIComponent(f.firm_id)}`;
+          const primaryTag = f.is_primary ? ' <span class="badge badge-info" style="font-size:9.5px; margin-left:4px;">PRIMARY</span>' : '';
+          html += `<tr>
+            <td>
+              <div style="font-weight:800;">${escHtml(f.firm_name)}${primaryTag}</div>
+              <div style="font-size:11px; color:var(--text-muted);">${escHtml(f.tagline || '-')}</div>
+            </td>
+            <td class="mono bold">${escHtml(f.firm_id)}</td>
+            <td class="mono">${escHtml(f.customer_no || '-')}</td>
+            <td class="center" style="font-size:11.5px;">
+              <strong>${f.user_count || 0}</strong> Users · <strong>${f.invoice_count || 0}</strong> Inv · <strong>${f.cn_count || 0}</strong> CN
+            </td>
+            <td style="font-size:11.5px;">
+              <a href="${portalPath}" target="_blank" class="pdf-pill" style="font-size:11px;">🔗 ${escHtml(portalPath)}</a>
+              <button class="btn btn-primary-sm" style="padding:3px 7px; font-size:10.5px; margin-left:4px;" onclick="copyPortalUrl('${portalPath}')">📋 Copy</button>
+            </td>
+            <td class="center">
+              <span class="badge ${f.active ? 'badge-success' : 'badge-danger'}">${f.active ? 'Active' : 'Suspended'}</span>
+            </td>
+            <td class="center" style="white-space:nowrap;">
+              <button class="btn btn-primary-sm" style="padding:4px 8px; font-size:11px;" onclick="editFirmPrompt('${escHtml(f.firm_id)}', '${escHtml(f.firm_name)}', '${escHtml(f.tagline || '')}', '${escHtml(f.customer_no || '')}')">✏️ Edit</button>
+              ${!f.is_primary ? `<button class="btn btn-primary-sm" style="padding:4px 8px; font-size:11px; margin-left:4px;" onclick="toggleFirmActive('${escHtml(f.firm_id)}', ${!f.active})">${f.active ? '⏸ Suspend' : '▶ Activate'}</button>` : ''}
+            </td>
+          </tr>`;
+        });
+        tbody.innerHTML = html || '<tr><td colspan="7" class="center">No firms configured</td></tr>';
+      } catch (e) {
+        tbody.innerHTML = `<tr><td colspan="7" class="center" style="color:var(--danger);">Error loading firms: ${escHtml(e)}</td></tr>`;
+      }
+    }
+
+    async function createSaaSFirm() {
+      const firm_name = document.getElementById('newFirmName').value.trim();
+      const firm_id = document.getElementById('newFirmId').value.trim();
+      const tagline = document.getElementById('newFirmTagline').value.trim();
+      const customer_no = document.getElementById('newFirmCustNo').value.trim();
+      const admin_username = document.getElementById('newFirmAdminUser').value.trim();
+      const admin_password = document.getElementById('newFirmAdminPwd').value;
+      if (!firm_name || !firm_id || !admin_username || !admin_password) {
+        showFirmsMsg(false, 'Firm Name, Firm ID, Admin Login ID, and Password are required.');
+        return;
+      }
+      try {
+        const res = await fetch('/api/firms/create', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ firm_id, firm_name, tagline, customer_no, admin_username, admin_password })
+        });
+        if (res.status === 401) { window.location.href = '/login'; return; }
+        const data = await res.json();
+        if (data.success) {
+          document.getElementById('newFirmName').value = '';
+          document.getElementById('newFirmId').value = '';
+          delete document.getElementById('newFirmId').dataset.touched;
+          document.getElementById('newFirmTagline').value = '';
+          document.getElementById('newFirmCustNo').value = '';
+          document.getElementById('newFirmAdminUser').value = '';
+          document.getElementById('newFirmAdminPwd').value = '';
+          const portalUrl = window.location.origin + `/firm/${encodeURIComponent(data.firm.firm_id)}`;
+          showFirmsMsg(true, `✅ Created firm '${data.firm.firm_name}'! Share dedicated login URL: ${portalUrl} (Login ID: ${data.admin_user.username})`);
+          loadFirmsTable();
+        } else {
+          showFirmsMsg(false, '❌ ' + (data.error || 'Could not create firm'));
+        }
+      } catch (e) {
+        showFirmsMsg(false, 'Network error: ' + e);
+      }
+    }
+
+    async function toggleFirmActive(firm_id, active) {
+      try {
+        const res = await fetch('/api/firms/update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ firm_id, active })
+        });
+        if (res.status === 401) { window.location.href = '/login'; return; }
+        const data = await res.json();
+        if (data.success) {
+          showFirmsMsg(true, `✅ Firm '${firm_id}' is now ${active ? 'Active' : 'Suspended'}.`);
+          loadFirmsTable();
+        } else {
+          showFirmsMsg(false, '❌ ' + (data.error || 'Update failed'));
+        }
+      } catch (e) {
+        showFirmsMsg(false, 'Network error: ' + e);
+      }
+    }
+
+    async function editFirmPrompt(firm_id, curName, curTagline, curCustNo) {
+      const firm_name = prompt('Firm Display Name:', curName);
+      if (firm_name === null) return;
+      const tagline = prompt('Location / Tagline:', curTagline);
+      if (tagline === null) return;
+      const customer_no = prompt('GGL Customer No. (optional):', curCustNo);
+      if (customer_no === null) return;
+      try {
+        const res = await fetch('/api/firms/update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ firm_id, firm_name, tagline, customer_no })
+        });
+        if (res.status === 401) { window.location.href = '/login'; return; }
+        const data = await res.json();
+        if (data.success) {
+          showFirmsMsg(true, `✅ Updated details for '${data.firm.firm_name}'.`);
+          loadFirmsTable();
+          if (firm_id === getFirmMeta().firm_id) await loadState(0, true);
+        } else {
+          showFirmsMsg(false, '❌ ' + (data.error || 'Update failed'));
+        }
+      } catch (e) {
+        showFirmsMsg(false, 'Network error: ' + e);
+      }
+    }
+
+    const newFirmIdInput = document.getElementById('newFirmId');
+    if (newFirmIdInput) {
+      newFirmIdInput.addEventListener('input', () => { newFirmIdInput.dataset.touched = '1'; });
     }
 
     // Modal UX: Close on Escape key press or clicking backdrop
@@ -4197,10 +4549,71 @@ def _build_invoice_rate_changes(prev_snap: dict, new_inv: dict) -> list:
     return changes
 
 
-def _record_and_sync(user, action, category, target, summary, changes=None, snapshot=None, sync_paths=None, client_ip='unknown'):
-    """Write persistent admin audit log entry and atomically sync changed files to private GitHub backup."""
+def _render_login_html(firm_meta=None):
+    """Render login HTML customized either for flagship Mehta Impex or a specific SaaS client firm."""
+    if firm_meta and firm_meta.get('firm_id') != PRIMARY_FIRM_ID:
+        esc_name = html_lib.escape(firm_meta.get('firm_name') or firm_meta['firm_id'])
+        esc_fid = html_lib.escape(firm_meta['firm_id'])
+        esc_tag = html_lib.escape(firm_meta.get('tagline') or 'Client Enterprise Workspace')
+        brand_tag = f"{esc_name.upper()} · GGL-RECON"
+        portal_sub = f"{esc_name} ({esc_tag}) · Isolated Workspace"
+        heading = f"Sign in to {esc_name}"
+        subtitle = "Isolated client workspace — all invoices, credit notes &amp; ledgers belong strictly to your firm."
+        if not firm_meta.get('active', True):
+            firm_input = (
+                f'<input type="hidden" id="firm_id" name="firm_id" value="{esc_fid}">'
+                f'<div style="margin-bottom:16px;padding:10px 12px;border-radius:10px;border:1px solid rgba(248,113,113,0.4);background:rgba(248,113,113,0.12);color:#FCA5A5;font-size:12px;">'
+                f'⛔ Workspace <strong>{esc_name}</strong> ({esc_fid}) is currently suspended. Contact Platform Owner.'
+                f'</div>'
+            )
+        else:
+            firm_input = (
+                f'<input type="hidden" id="firm_id" name="firm_id" value="{esc_fid}">'
+                f'<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:16px;padding:10px 12px;border-radius:10px;border:1px solid var(--border-strong);background:rgba(56,189,248,0.08);font-size:12px;">'
+                f'<span>🏢 Workspace: <strong>{esc_name}</strong> <code style="opacity:0.85;">({esc_fid})</code></span>'
+                f'<a href="/login?switch=1" style="color:var(--accent);font-weight:700;text-decoration:none;font-size:11.5px;white-space:nowrap;">Switch Firm →</a>'
+                f'</div>'
+            )
+        title_str = f"Sign In | {esc_name} — GGL-Recon"
+    else:
+        brand_tag = 'MEHTA IMPEX · GGL ENTERPRISE'
+        portal_sub = 'GGL-Recon Multi-Firm Portal · Flagship: Mehta Impex'
+        heading = 'Sign in to GGL-Recon'
+        subtitle = 'Mehta Impex flagship workspace &amp; authorized client firm portals'
+        firm_input = (
+            '<details style="margin-bottom:16px;border:1px solid var(--border);border-radius:10px;padding:8px 12px;background:var(--surface);">'
+            '<summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--text-muted);user-select:none;">'
+            '🏢 Client Firm Workspace? <span style="font-weight:500;">(Optional — leave blank for Mehta Impex)</span>'
+            '</summary>'
+            '<div class="form-group" style="margin-top:10px;margin-bottom:4px;">'
+            '<label for="firm_id"><span>Firm / Company ID</span></label>'
+            '<div class="input-wrap">'
+            '<span class="input-icon">🏢</span>'
+            '<input type="text" id="firm_id" name="firm_id" placeholder="e.g. xyz (leave blank for Mehta Impex)" autocomplete="organization">'
+            '</div>'
+            '</div>'
+            '</details>'
+        )
+        title_str = 'Sign In | Mehta Impex — GGL-Recon Audit System'
+
+    return (
+        LOGIN_HTML
+        .replace('<title>Sign In | GGL-Recon Audit System</title>', f'<title>{title_str}</title>', 1)
+        .replace('__LOGIN_BRAND_TAG__', brand_tag)
+        .replace('__LOGIN_PORTAL_SUB__', portal_sub)
+        .replace('__LOGIN_HEADING__', heading)
+        .replace('__LOGIN_SUBTITLE__', subtitle)
+        .replace('__LOGIN_FIRM_INPUT__', firm_input)
+    )
+
+
+def _record_and_sync(user, action, category, target, summary, changes=None, snapshot=None, sync_paths=None, client_ip='unknown', ctx=None, root_sync_paths=None):
+    """Write persistent firm-scoped admin audit log entry and atomically sync changed files to private GitHub backup."""
+    target_ctx = ctx or get_tenant_context((user or {}).get('firm_id', PRIMARY_FIRM_ID)) or PRIMARY_CTX
+    t_audit = target_ctx['audit_logger']
+    sync_prefix = target_ctx.get('sync_prefix', '')
     sync_enabled = cloud_sync.is_enabled()
-    entry = audit_logger.record(
+    entry = t_audit.record(
         user=user,
         action=action,
         category=category,
@@ -4212,42 +4625,58 @@ def _record_and_sync(user, action, category, target, summary, changes=None, snap
         cloud_synced=sync_enabled,
         cloud_info=('Synced to private GitHub vault' if sync_enabled else 'Saved to local disk'),
     )
-    paths = list(sync_paths or [])
-    if 'audit_log.json' not in paths:
-        paths.append('audit_log.json')
+    tenant_rel_paths = list(sync_paths or [])
+    if 'audit_log.json' not in tenant_rel_paths:
+        tenant_rel_paths.append('audit_log.json')
+
+    final_paths = []
+    for p in tenant_rel_paths:
+        clean_p = p.lstrip('/')
+        full_rel = f"{sync_prefix}{clean_p}" if (sync_prefix and not clean_p.startswith(sync_prefix)) else clean_p
+        if full_rel not in final_paths:
+            final_paths.append(full_rel)
+    for rp in (root_sync_paths or []):
+        clean_rp = rp.lstrip('/')
+        if clean_rp not in final_paths:
+            final_paths.append(clean_rp)
+
     if sync_enabled:
         synced, sync_info = cloud_sync.push_files(
             DATA_DIR,
-            paths,
-            f"[{action}] {target} by {(user or {}).get('username', 'system')}"
+            final_paths,
+            f"[{action}] [{target_ctx['firm_id']}] {target} by {(user or {}).get('username', 'system')}"
         )
         if not synced:
-            audit_logger.mark_cloud_status(entry['id'], False, sync_info)
+            t_audit.mark_cloud_status(entry['id'], False, sync_info)
         return entry, synced, sync_info
     return entry, False, 'Local disk only'
 
-def get_full_state_dict(user=None):
-    engine.load()
-    monthly = engine.get_monthly_reconciliation()
-    audit = engine.get_audit_report()
-    tonnage = engine.get_tonnage_incentives()
-    ledger_25_26 = {}
-    if os.path.exists(engine.data_file):
-        try:
-            with open(engine.data_file) as f:
-                s_data = json.load(f)
-                ledger_25_26 = s_data.get('ledger_25_26', {})
-        except:
-            pass
+def get_full_state_dict(user=None, ctx=None):
+    target_ctx = ctx or get_tenant_context((user or {}).get('firm_id', PRIMARY_FIRM_ID)) or PRIMARY_CTX
+    t_engine = target_ctx['engine']
+    with target_ctx['mutation_lock']:
+        t_engine.load()
+        monthly = t_engine.get_monthly_reconciliation()
+        audit = t_engine.get_audit_report()
+        tonnage = t_engine.get_tonnage_incentives()
+        ledger_25_26 = {}
+        if os.path.exists(t_engine.data_file):
+            try:
+                with open(t_engine.data_file) as f:
+                    s_data = json.load(f)
+                    ledger_25_26 = s_data.get('ledger_25_26', {})
+            except Exception:
+                pass
 
-    cd_tracker = engine.get_cd_tracker_data()
-    safety = engine.validate_safety_integrity()
+        cd_tracker = t_engine.get_cd_tracker_data()
+        safety = t_engine.validate_safety_integrity()
     return {
         'current_user': user,
+        'firm': target_ctx['meta'],
         'roles': ROLES,
-        'invoices': engine.invoices,
-        'credit_notes': engine.credit_notes,
-        'ledger': engine.ledger,
+        'invoices': t_engine.invoices,
+        'credit_notes': t_engine.credit_notes,
+        'ledger': t_engine.ledger,
         'ledger_25_26': ledger_25_26,
         'audit': audit,
         'safety': safety,
@@ -4305,7 +4734,15 @@ class RequestHandler(BaseHTTPRequestHandler):
         token = self._get_session_token()
         if not token:
             return None
-        return auth_manager.get_session_user(token)
+        return auth_manager.get_session_user(token, tenant_manager=tenant_manager)
+
+    def _get_current_tenant_context(self, user):
+        if not user:
+            return None
+        ctx = get_tenant_context(user.get('firm_id'))
+        if not ctx or not ctx['meta'].get('active', True):
+            return None
+        return ctx
 
     def _send_json(self, status, payload, extra_headers=None):
         self.send_response(status)
@@ -4385,15 +4822,24 @@ class RequestHandler(BaseHTTPRequestHandler):
         if parsed_path in ('/', '/index.html') and not self._get_current_user():
             self._redirect('/login')
             return
+        if parsed_path.startswith('/firm/'):
+            slug = parsed_path[len('/firm/'):].strip('/')
+            fid = normalize_firm_id(slug) if ('/' not in slug) else ''
+            if not fid or not tenant_manager.get_firm(fid):
+                self.send_error(404, 'Firm workspace not found')
+                return
         self.send_response(200)
         self.send_header('Content-Type', 'text/html; charset=utf-8')
         self._send_security_headers()
         self.end_headers()
 
     def do_GET(self):
-        parsed_path = urlparse(self.path).path
+        parsed_url = urlparse(self.path)
+        parsed_path = parsed_url.path
+        query_params = parse_qs(parsed_url.query)
+
         if parsed_path == '/login':
-            if self._get_current_user():
+            if self._get_current_user() and query_params.get('switch', ['0'])[0] != '1':
                 self._redirect('/')
                 return
             self.send_response(200)
@@ -4401,10 +4847,31 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
             self._send_security_headers()
             self.end_headers()
-            self.wfile.write(LOGIN_HTML.encode('utf-8'))
+            self.wfile.write(_render_login_html(None).encode('utf-8'))
+        elif parsed_path.startswith('/firm/'):
+            slug = parsed_path[len('/firm/'):].strip('/')
+            if not slug or '/' in slug:
+                self.send_error(404, 'Firm workspace not found')
+                return
+            fid = normalize_firm_id(slug)
+            firm_meta = tenant_manager.get_firm(fid)
+            if not firm_meta:
+                self.send_error(404, f'Firm workspace "{slug}" not found')
+                return
+            cur_user = self._get_current_user()
+            if cur_user and cur_user.get('firm_id') == firm_meta['firm_id'] and query_params.get('switch', ['0'])[0] != '1':
+                self._redirect('/')
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(_render_login_html(firm_meta).encode('utf-8'))
         elif parsed_path == '/' or parsed_path == '/index.html':
             user = self._get_current_user()
-            if not user:
+            ctx = self._get_current_tenant_context(user)
+            if not user or not ctx:
                 self._redirect('/login')
                 return
             self.send_response(200)
@@ -4412,9 +4879,15 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
             self._send_security_headers()
             self.end_headers()
-            state_data = get_full_state_dict(user=user)
+            state_data = get_full_state_dict(user=user, ctx=ctx)
             state_json = json.dumps(state_data)
-            rendered_html = HTML_CONTENT.replace('/* __INITIAL_STATE_JSON__ */', f"window.INITIAL_DATA = {state_json};")
+            esc_firm_title = html_lib.escape(ctx['meta'].get('firm_name') or 'Dashboard')
+            rendered_html = (
+                HTML_CONTENT
+                .replace('<title>GGL-Recon | Gujarat Guardian Rate Difference & Ledger Audit</title>',
+                         f'<title>GGL-Recon | {esc_firm_title} — Rate Difference &amp; Ledger Audit</title>', 1)
+                .replace('/* __INITIAL_STATE_JSON__ */', f"window.INITIAL_DATA = {state_json};")
+            )
             self.wfile.write(rendered_html.encode('utf-8'))
         elif parsed_path == '/favicon.ico':
             self.send_response(204)
@@ -4426,21 +4899,53 @@ class RequestHandler(BaseHTTPRequestHandler):
             user = self._require_auth_api('view')
             if not user:
                 return
-            state_data = get_full_state_dict(user=user)
+            ctx = self._get_current_tenant_context(user)
+            if not ctx:
+                self._send_json(403, {'success': False, 'error': 'Firm workspace is inactive or missing.'})
+                return
+            state_data = get_full_state_dict(user=user, ctx=ctx)
             self._send_json(200, state_data)
         elif parsed_path == '/api/users':
             user = self._require_auth_api('manage_users')
             if not user:
                 return
-            self._send_json(200, {'success': True, 'users': auth_manager.list_users(), 'roles': ROLES})
+            self._send_json(200, {'success': True, 'users': auth_manager.list_users(firm_id=user['firm_id']), 'roles': ROLES})
+        elif parsed_path == '/api/firms':
+            user = self._require_auth_api('manage_firms')
+            if not user:
+                return
+            if not user.get('is_platform_owner'):
+                self._send_json(403, {'success': False, 'error': 'Only the Platform Owner can manage SaaS firms.'})
+                return
+            tenant_manager.reload()
+            user_counts = auth_manager.count_users_by_firm()
+            firms_out = []
+            for f_meta in tenant_manager.list_firms():
+                f_ctx = get_tenant_context(f_meta['firm_id'])
+                inv_cnt = 0
+                cn_cnt = 0
+                if f_ctx:
+                    with f_ctx['mutation_lock']:
+                        f_ctx['engine'].load()
+                        inv_cnt = len(f_ctx['engine'].invoices)
+                        cn_cnt = len(f_ctx['engine'].credit_notes)
+                row = dict(f_meta)
+                row['user_count'] = user_counts.get(f_meta['firm_id'], 0)
+                row['invoice_count'] = inv_cnt
+                row['cn_count'] = cn_cnt
+                firms_out.append(row)
+            self._send_json(200, {'success': True, 'firms': firms_out})
         elif parsed_path == '/api/audit-log':
             user = self._require_auth_api('manage_users')
             if not user:
                 return
-            query = parse_qs(urlparse(self.path).query)
-            cat = query.get('category', ['all'])[0]
-            q = query.get('q', [''])[0]
-            entries = audit_logger.list_entries(category=cat, search=q, limit=300)
+            ctx = self._get_current_tenant_context(user)
+            if not ctx:
+                self._send_json(403, {'success': False, 'error': 'Firm workspace is inactive or missing.'})
+                return
+            cat = query_params.get('category', ['all'])[0]
+            q = query_params.get('q', [''])[0]
+            entries = ctx['audit_logger'].list_entries(category=cat, search=q, limit=300)
             self._send_json(200, {
                 'success': True,
                 'entries': entries,
@@ -4450,32 +4955,40 @@ class RequestHandler(BaseHTTPRequestHandler):
             user = self._require_auth_api('manage_users')
             if not user:
                 return
-            engine.load()
-            backup_payload = {
-                'exported_at': datetime.now().isoformat(),
-                'exported_by': user.get('username'),
-                'recon_state': {
-                    'invoices': engine.invoices,
-                    'credit_notes': engine.credit_notes,
-                    'ledger': engine.ledger,
-                },
-                'audit_log': audit_logger.list_entries(limit=1000),
-            }
+            ctx = self._get_current_tenant_context(user)
+            if not ctx:
+                self._send_json(403, {'success': False, 'error': 'Firm workspace is inactive or missing.'})
+                return
+            t_engine = ctx['engine']
+            with ctx['mutation_lock']:
+                t_engine.load()
+                backup_payload = {
+                    'firm': ctx['meta'],
+                    'exported_at': datetime.now().isoformat(),
+                    'exported_by': user.get('username'),
+                    'recon_state': {
+                        'invoices': t_engine.invoices,
+                        'credit_notes': t_engine.credit_notes,
+                        'ledger': t_engine.ledger,
+                    },
+                    'audit_log': ctx['audit_logger'].list_entries(limit=1000),
+                }
             raw_bytes = json.dumps(backup_payload, indent=2).encode('utf-8')
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
-            self.send_header('Content-Disposition', f'attachment; filename="GGL_Recon_Backup_{datetime.now().strftime("%Y%m%d")}.json"')
+            fname_prefix = 'GGL_Recon_Backup' if ctx['firm_id'] == PRIMARY_FIRM_ID else f"GGL_Recon_Backup_{ctx['firm_id']}"
+            self.send_header('Content-Disposition', f'attachment; filename="{fname_prefix}_{datetime.now().strftime("%Y%m%d")}.json"')
             self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
             self._send_security_headers()
             self.end_headers()
             self.wfile.write(raw_bytes)
         elif parsed_path == '/api/view-pdf':
             user = self._get_current_user()
-            if not user:
+            ctx = self._get_current_tenant_context(user)
+            if not user or not ctx:
                 self._redirect('/login')
                 return
-            query = parse_qs(urlparse(self.path).query)
-            raw_doc = query.get('doc', [''])[0].strip()
+            raw_doc = query_params.get('doc', [''])[0].strip()
             if '..' in raw_doc or '/' in raw_doc or '\\' in raw_doc or '\x00' in raw_doc:
                 self.send_error(400, "Invalid document parameter")
                 return
@@ -4483,15 +4996,16 @@ class RequestHandler(BaseHTTPRequestHandler):
             if not clean_doc or clean_doc in ['.', '..']:
                 self.send_error(400, "Invalid document parameter")
                 return
-            
-            pdf_path = os.path.join(PDF_STORE_DIR, f"{clean_doc}.pdf")
-            if not os.path.exists(pdf_path):
-                for f in os.listdir(PDF_STORE_DIR):
+
+            t_pdf_dir = ctx['pdf_store_dir']
+            pdf_path = os.path.join(t_pdf_dir, f"{clean_doc}.pdf")
+            if not os.path.exists(pdf_path) and os.path.isdir(t_pdf_dir):
+                for f in os.listdir(t_pdf_dir):
                     if clean_doc and (clean_doc in f or f.startswith(clean_doc)):
-                        pdf_path = os.path.join(PDF_STORE_DIR, f)
+                        pdf_path = os.path.join(t_pdf_dir, f)
                         break
-                        
-            real_store = os.path.realpath(PDF_STORE_DIR)
+
+            real_store = os.path.realpath(t_pdf_dir)
             real_target = os.path.realpath(pdf_path)
             is_inside = False
             try:
@@ -4512,35 +5026,42 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self.send_error(404, f"PDF for document {clean_doc} not found")
         elif parsed_path == '/api/download-excel':
             user = self._get_current_user()
-            if not user:
+            ctx = self._get_current_tenant_context(user)
+            if not user or not ctx:
                 self._redirect('/login')
                 return
-            generate_reconciliation_workbook(engine, EXCEL_PATH)
-            if os.path.exists(EXCEL_PATH):
+            with ctx['mutation_lock']:
+                ctx['engine'].load()
+                generate_reconciliation_workbook(ctx['engine'], ctx['excel_path'], firm_meta=ctx['meta'])
+            if os.path.exists(ctx['excel_path']):
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-                self.send_header('Content-Disposition', 'attachment; filename="GGL_Master_Reconciliation.xlsx"')
+                dl_name = 'GGL_Master_Reconciliation.xlsx' if ctx['firm_id'] == PRIMARY_FIRM_ID else f"GGL_Master_Reconciliation_{ctx['firm_id']}.xlsx"
+                self.send_header('Content-Disposition', f'attachment; filename="{dl_name}"')
                 self._send_security_headers()
                 self.end_headers()
-                with open(EXCEL_PATH, 'rb') as f:
+                with open(ctx['excel_path'], 'rb') as f:
                     self.wfile.write(f.read())
             else:
                 self.send_error(404, "Excel file not found")
         elif parsed_path == '/api/download-claim-pdf':
             user = self._get_current_user()
-            if not user:
+            ctx = self._get_current_tenant_context(user)
+            if not user or not ctx:
                 self._redirect('/login')
                 return
-            claim_pdf_path = os.path.join(DATA_DIR, 'GGL_Rate_Difference_Claim_Report_FY26-27.pdf')
-            generate_monthly_claim_pdf(engine, claim_pdf_path)
-            if os.path.exists(claim_pdf_path):
+            with ctx['mutation_lock']:
+                ctx['engine'].load()
+                generate_monthly_claim_pdf(ctx['engine'], ctx['claim_pdf_path'], firm_meta=ctx['meta'])
+            if os.path.exists(ctx['claim_pdf_path']):
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/pdf')
-                self.send_header('Content-Disposition', 'inline; filename="GGL_Rate_Difference_Claim_Report_FY26-27.pdf"')
+                dl_pdf_name = 'GGL_Rate_Difference_Claim_Report_FY26-27.pdf' if ctx['firm_id'] == PRIMARY_FIRM_ID else f"GGL_Rate_Difference_Claim_Report_{ctx['firm_id']}.pdf"
+                self.send_header('Content-Disposition', f'inline; filename="{dl_pdf_name}"')
                 self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
                 self._send_security_headers()
                 self.end_headers()
-                with open(claim_pdf_path, 'rb') as f:
+                with open(ctx['claim_pdf_path'], 'rb') as f:
                     self.wfile.write(f.read())
             else:
                 self.send_error(500, "Error generating claim PDF")
@@ -4563,7 +5084,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                 req.get('username', ''),
                 req.get('password', ''),
                 remember=bool(req.get('remember', False)),
-                client_ip=self._get_client_ip()
+                client_ip=self._get_client_ip(),
+                firm_id=req.get('firm_id', ''),
+                tenant_manager=tenant_manager,
             )
             if auth_err:
                 if res and res.get('rate_limited'):
@@ -4589,6 +5112,10 @@ class RequestHandler(BaseHTTPRequestHandler):
             user = self._require_auth_api('view')
             if not user:
                 return
+            ctx = self._get_current_tenant_context(user)
+            if not ctx:
+                self._send_json(403, {'success': False, 'error': 'Firm workspace is inactive or missing.'})
+                return
             req, err = self._read_json_body()
             if err:
                 msg, code = err
@@ -4597,13 +5124,15 @@ class RequestHandler(BaseHTTPRequestHandler):
             ok, msg = auth_manager.change_own_password(
                 user['username'],
                 req.get('current_password', ''),
-                req.get('new_password', '')
+                req.get('new_password', ''),
+                firm_id=user['firm_id'],
             )
             if ok:
                 _, synced, sync_info = _record_and_sync(
                     user, 'PASSWORD_CHANGE', 'security', f"User '{user['username']}'",
                     f"Account '{user['username']}' updated its password.",
-                    sync_paths=['users.json'],
+                    ctx=ctx,
+                    root_sync_paths=['users.json'],
                     client_ip=self._get_client_ip(),
                 )
                 self._send_json(200, {'success': True, 'message': msg, 'cloud_synced': synced})
@@ -4615,6 +5144,10 @@ class RequestHandler(BaseHTTPRequestHandler):
             user = self._require_auth_api('manage_users')
             if not user:
                 return
+            ctx = self._get_current_tenant_context(user)
+            if not ctx:
+                self._send_json(403, {'success': False, 'error': 'Firm workspace is inactive or missing.'})
+                return
             req, err = self._read_json_body()
             if err:
                 msg, code = err
@@ -4624,7 +5157,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 req.get('username', ''),
                 req.get('name', ''),
                 req.get('role', 'viewer'),
-                req.get('password', '')
+                req.get('password', ''),
+                firm_id=user['firm_id'],
             )
             if c_err:
                 self._send_json(400, {'success': False, 'error': c_err})
@@ -4633,7 +5167,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                     user, 'USER_CREATE', 'security', f"User '{created['username']}'",
                     f"Created user '{created['username']}' with role '{created['role']}'.",
                     changes=[{'field': 'role', 'label': 'Initial Role', 'old_value': '-', 'new_value': created['role']}],
-                    sync_paths=['users.json'],
+                    ctx=ctx,
+                    root_sync_paths=['users.json'],
                     client_ip=self._get_client_ip(),
                 )
                 self._send_json(200, {'success': True, 'user': created})
@@ -4643,20 +5178,26 @@ class RequestHandler(BaseHTTPRequestHandler):
             user = self._require_auth_api('manage_users')
             if not user:
                 return
+            ctx = self._get_current_tenant_context(user)
+            if not ctx:
+                self._send_json(403, {'success': False, 'error': 'Firm workspace is inactive or missing.'})
+                return
             req, err = self._read_json_body()
             if err:
                 msg, code = err
                 self._send_json(code, {'success': False, 'error': msg})
                 return
+            fid = user['firm_id']
             target_uname = (req.get('username', '') or '').strip().lower()
-            before_user = next((u for u in auth_manager.list_users() if u['username'] == target_uname), None)
+            before_user = next((u for u in auth_manager.list_users(firm_id=fid) if u['username'] == target_uname), None)
             updated, u_err = auth_manager.update_user(
                 user['username'],
                 req.get('username', ''),
                 role=req.get('role'),
                 name=req.get('name'),
                 active=req.get('active'),
-                new_password=req.get('new_password')
+                new_password=req.get('new_password'),
+                firm_id=fid,
             )
             if u_err:
                 self._send_json(400, {'success': False, 'error': u_err})
@@ -4673,7 +5214,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                     user, 'USER_UPDATE', 'security', f"User '{updated['username']}'",
                     f"Updated user '{updated['username']}' settings.",
                     changes=changes,
-                    sync_paths=['users.json'],
+                    ctx=ctx,
+                    root_sync_paths=['users.json'],
                     client_ip=self._get_client_ip(),
                 )
                 self._send_json(200, {'success': True, 'user': updated})
@@ -4683,18 +5225,23 @@ class RequestHandler(BaseHTTPRequestHandler):
             user = self._require_auth_api('manage_users')
             if not user:
                 return
+            ctx = self._get_current_tenant_context(user)
+            if not ctx:
+                self._send_json(403, {'success': False, 'error': 'Firm workspace is inactive or missing.'})
+                return
             req, err = self._read_json_body()
             if err:
                 msg, code = err
                 self._send_json(code, {'success': False, 'error': msg})
                 return
-            ok, msg = auth_manager.delete_user(user['username'], req.get('username', ''))
+            ok, msg = auth_manager.delete_user(user['username'], req.get('username', ''), firm_id=user['firm_id'])
             if ok:
                 target_u = (req.get('username', '') or '').strip().lower()
                 _record_and_sync(
                     user, 'USER_DELETE', 'security', f"User '{target_u}'",
                     f"Deleted user account '{target_u}'.",
-                    sync_paths=['users.json'],
+                    ctx=ctx,
+                    root_sync_paths=['users.json'],
                     client_ip=self._get_client_ip(),
                 )
                 self._send_json(200, {'success': True, 'message': msg})
@@ -4702,9 +5249,126 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {'success': False, 'error': msg})
             return
 
+        if parsed_path == '/api/firms/create':
+            user = self._require_auth_api('manage_firms')
+            if not user:
+                return
+            if not user.get('is_platform_owner'):
+                self._send_json(403, {'success': False, 'error': 'Only the Platform Owner can onboard SaaS firms.'})
+                return
+            req, err = self._read_json_body()
+            if err:
+                msg, code = err
+                self._send_json(code, {'success': False, 'error': msg})
+                return
+            admin_uname = (req.get('admin_username') or '').strip().lower()
+            admin_pwd = req.get('admin_password') or ''
+            admin_name = (req.get('admin_name') or '').strip()
+            if not admin_uname or not admin_uname.replace('_', '').replace('-', '').replace('.', '').isalnum():
+                self._send_json(400, {'success': False, 'error': 'Initial Admin Login ID must be alphanumeric (letters, numbers, _, -, . allowed).'})
+                return
+            if len(admin_pwd) < 4:
+                self._send_json(400, {'success': False, 'error': 'Initial Admin Password must be at least 4 characters.'})
+                return
+
+            created_firm, f_err = tenant_manager.create_firm(
+                req.get('firm_id', ''),
+                req.get('firm_name', ''),
+                tagline=req.get('tagline', ''),
+                customer_no=req.get('customer_no', ''),
+            )
+            if f_err:
+                self._send_json(400, {'success': False, 'error': f_err})
+                return
+
+            new_fid = created_firm['firm_id']
+            new_admin, u_err = auth_manager.create_user(
+                admin_uname,
+                admin_name or f"{created_firm['firm_name']} Admin",
+                'admin',
+                admin_pwd,
+                firm_id=new_fid,
+            )
+            if u_err:
+                self._send_json(400, {'success': False, 'error': u_err})
+                return
+
+            new_ctx = get_tenant_context(new_fid)
+            new_prefix = new_ctx['sync_prefix'] if new_ctx else f"tenants/{new_fid}/"
+            if new_ctx:
+                new_ctx['audit_logger'].record(
+                    user={'username': 'platform', 'name': 'Platform Provisioner', 'role': 'admin'},
+                    action='FIRM_PROVISIONED',
+                    category='security',
+                    target=f"Firm '{created_firm['firm_name']}' ({new_fid})",
+                    summary=f"Isolated SaaS workspace provisioned with initial admin '{new_admin['username']}'.",
+                    changes=[{'field': 'firm_id', 'label': 'Workspace ID', 'old_value': '-', 'new_value': new_fid}],
+                    client_ip=self._get_client_ip(),
+                    cloud_synced=cloud_sync.is_enabled(),
+                )
+            _record_and_sync(
+                user, 'SAAS_FIRM_CREATE', 'security', f"Firm '{created_firm['firm_name']}' ({new_fid})",
+                f"Onboarded SaaS client firm '{created_firm['firm_name']}' (ID: {new_fid}, Admin: {new_admin['username']}).",
+                changes=[
+                    {'field': 'firm_id', 'label': 'Firm ID', 'old_value': '-', 'new_value': new_fid},
+                    {'field': 'admin_username', 'label': 'Admin User', 'old_value': '-', 'new_value': new_admin['username']},
+                ],
+                ctx=PRIMARY_CTX,
+                root_sync_paths=[
+                    'firms.json',
+                    'users.json',
+                    f"{new_prefix}recon_state.json",
+                    f"{new_prefix}audit_log.json",
+                ],
+                client_ip=self._get_client_ip(),
+            )
+            self._send_json(200, {'success': True, 'firm': created_firm, 'admin_user': new_admin})
+            return
+
+        if parsed_path == '/api/firms/update':
+            user = self._require_auth_api('manage_firms')
+            if not user:
+                return
+            if not user.get('is_platform_owner'):
+                self._send_json(403, {'success': False, 'error': 'Only the Platform Owner can update SaaS firms.'})
+                return
+            req, err = self._read_json_body()
+            if err:
+                msg, code = err
+                self._send_json(code, {'success': False, 'error': msg})
+                return
+            fid = req.get('firm_id', '')
+            updated_firm, f_err = tenant_manager.update_firm(
+                fid,
+                firm_name=req.get('firm_name'),
+                tagline=req.get('tagline'),
+                customer_no=req.get('customer_no'),
+                fy_label=req.get('fy_label'),
+                active=req.get('active'),
+            )
+            if f_err:
+                self._send_json(400, {'success': False, 'error': f_err})
+                return
+            if req.get('active') is False:
+                auth_manager.revoke_firm_sessions(updated_firm['firm_id'])
+            get_tenant_context(updated_firm['firm_id'])
+            _record_and_sync(
+                user, 'SAAS_FIRM_UPDATE', 'security', f"Firm '{updated_firm['firm_name']}' ({updated_firm['firm_id']})",
+                f"Updated SaaS firm '{updated_firm['firm_name']}' (Active: {updated_firm.get('active', True)}).",
+                ctx=PRIMARY_CTX,
+                root_sync_paths=['firms.json'],
+                client_ip=self._get_client_ip(),
+            )
+            self._send_json(200, {'success': True, 'firm': updated_firm})
+            return
+
         if parsed_path == '/api/audit-log/restore':
             user = self._require_auth_api('manage_users')
             if not user:
+                return
+            ctx = self._get_current_tenant_context(user)
+            if not ctx:
+                self._send_json(403, {'success': False, 'error': 'Firm workspace is inactive or missing.'})
                 return
             req, err = self._read_json_body()
             if err:
@@ -4712,22 +5376,23 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._send_json(code, {'success': False, 'error': msg})
                 return
             entry_id = req.get('entry_id', '')
-            entry = audit_logger.get_entry(entry_id)
+            entry = ctx['audit_logger'].get_entry(entry_id)
             if not entry or not entry.get('snapshot') or not entry['snapshot'].get('invoice_no'):
                 self._send_json(404, {'success': False, 'error': 'Restorable rate snapshot not found for this entry.'})
                 return
             snap = entry['snapshot']
             inv_no = snap['invoice_no']
-            with _mutation_lock:
-                engine.load()
-                if inv_no not in engine.invoices:
+            t_engine = ctx['engine']
+            with ctx['mutation_lock']:
+                t_engine.load()
+                if inv_no not in t_engine.invoices:
                     self._send_json(404, {'success': False, 'error': f'Invoice #{inv_no} not found.'})
                     return
 
-                cur_inv = engine.invoices[inv_no]
+                cur_inv = t_engine.invoices[inv_no]
                 cur_snapshot = _snapshot_invoice_rates(cur_inv)
 
-                engine.set_agreed_rates_and_surcharges(
+                t_engine.set_agreed_rates_and_surcharges(
                     inv_no,
                     rates=snap.get('rates', {}),
                     agreed_fe_rate=snap.get('agreed_fe_rate'),
@@ -4735,8 +5400,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                     agreed_pms_rate=snap.get('agreed_pms_rate'),
                     agreed_pms=snap.get('agreed_pms'),
                 )
-                generate_reconciliation_workbook(engine, EXCEL_PATH)
-                new_inv = engine.invoices[inv_no]
+                generate_reconciliation_workbook(t_engine, ctx['excel_path'], firm_meta=ctx['meta'])
+                new_inv = t_engine.invoices[inv_no]
                 changes = _build_invoice_rate_changes(cur_snapshot, new_inv)
 
                 _, synced, sync_info = _record_and_sync(
@@ -4746,9 +5411,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                     changes=changes,
                     snapshot=cur_snapshot,
                     sync_paths=['recon_state.json'],
+                    ctx=ctx,
                     client_ip=self._get_client_ip(),
                 )
-                state_out = get_full_state_dict(user=user)
+                state_out = get_full_state_dict(user=user, ctx=ctx)
             self._send_json(200, {
                 'success': True,
                 'message': f"Restored Invoice #{inv_no} rates",
@@ -4761,6 +5427,10 @@ class RequestHandler(BaseHTTPRequestHandler):
         if parsed_path == '/api/save-rates':
             user = self._require_auth_api('edit_rates')
             if not user:
+                return
+            ctx = self._get_current_tenant_context(user)
+            if not ctx:
+                self._send_json(403, {'success': False, 'error': 'Firm workspace is inactive or missing.'})
                 return
             req, err = self._read_json_body()
             if err:
@@ -4776,17 +5446,18 @@ class RequestHandler(BaseHTTPRequestHandler):
             agreed_pms = req.get('agreed_pms')
             confirm_unchanged = bool(req.get('confirm_unchanged', False))
 
-            with _mutation_lock:
-                engine.load()
-                if not inv_no or inv_no not in engine.invoices:
+            t_engine = ctx['engine']
+            with ctx['mutation_lock']:
+                t_engine.load()
+                if not inv_no or inv_no not in t_engine.invoices:
                     self._send_json(404, {'success': False, 'error': f'Invoice #{inv_no} not found in database.'})
                     return
 
-                prev_inv = engine.invoices[inv_no]
+                prev_inv = t_engine.invoices[inv_no]
                 old_snapshot = _snapshot_invoice_rates(prev_inv)
 
                 try:
-                    engine.set_agreed_rates_and_surcharges(
+                    t_engine.set_agreed_rates_and_surcharges(
                         inv_no,
                         rates=rates,
                         agreed_fe_rate=agreed_fe_rate,
@@ -4795,8 +5466,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                         agreed_pms=agreed_pms,
                         confirm_unchanged=confirm_unchanged
                     )
-                    generate_reconciliation_workbook(engine, EXCEL_PATH)
-                    new_inv = engine.invoices[inv_no]
+                    generate_reconciliation_workbook(t_engine, ctx['excel_path'], firm_meta=ctx['meta'])
+                    new_inv = t_engine.invoices[inv_no]
                     changes = _build_invoice_rate_changes(old_snapshot, new_inv)
 
                     m_key = new_inv.get('month_key') or new_inv.get('invoice_date', '')[:7]
@@ -4820,22 +5491,27 @@ class RequestHandler(BaseHTTPRequestHandler):
                         changes=changes,
                         snapshot=old_snapshot if changes else None,
                         sync_paths=['recon_state.json'],
+                        ctx=ctx,
                         client_ip=self._get_client_ip(),
                     )
                     res = {
                         'success': True,
                         'cloud_synced': synced,
                         'cloud_info': sync_info,
-                        'state': get_full_state_dict(user=user),
+                        'state': get_full_state_dict(user=user, ctx=ctx),
                     }
                 except Exception as e:
                     res = {'success': False, 'error': f'Error saving agreed rates: {str(e)}'}
 
             self._send_json(200, res)
-            
+
         elif parsed_path in ['/api/upload-document', '/api/upload-bill', '/api/upload-cn', '/api/upload-ledger']:
             user = self._require_auth_api('upload_docs')
             if not user:
+                return
+            ctx = self._get_current_tenant_context(user)
+            if not ctx:
+                self._send_json(403, {'success': False, 'error': 'Firm workspace is inactive or missing.'})
                 return
             file_bytes, up_err = self._parse_multipart_file()
             if up_err:
@@ -4851,12 +5527,18 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {'success': False, 'error': 'Invalid file format: Only official PDF files (file must begin with %PDF) are accepted.'})
                 return
 
-            with _mutation_lock:
-                engine.load()
-                # 1. Byte-level hash check against existing PDF store
+            t_engine = ctx['engine']
+            t_pdf_dir = ctx['pdf_store_dir']
+            t_upload_dir = ctx['upload_dir']
+            os.makedirs(t_pdf_dir, exist_ok=True)
+            os.makedirs(t_upload_dir, exist_ok=True)
+
+            with ctx['mutation_lock']:
+                t_engine.load()
+                # 1. Byte-level hash check against existing firm-scoped PDF store
                 incoming_hash = hashlib.sha256(file_bytes).hexdigest()
-                for existing_file in os.listdir(PDF_STORE_DIR):
-                    existing_path = os.path.join(PDF_STORE_DIR, existing_file)
+                for existing_file in os.listdir(t_pdf_dir):
+                    existing_path = os.path.join(t_pdf_dir, existing_file)
                     if os.path.isfile(existing_path):
                         try:
                             with open(existing_path, 'rb') as ef:
@@ -4864,7 +5546,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                                     res = {
                                         'success': False,
                                         'is_duplicate': True,
-                                        'error': f"Identical PDF Detected: This file matches '{existing_file}' already stored in the system. Upload declined to protect record consistency."
+                                        'error': f"Identical PDF Detected: This file matches '{existing_file}' already stored in your workspace. Upload declined to protect record consistency."
                                     }
                                     self._send_json(200, res)
                                     return
@@ -4872,208 +5554,215 @@ class RequestHandler(BaseHTTPRequestHandler):
                             pass
 
                 filename = f"upload_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.pdf"
-                dest_path = os.path.join(UPLOAD_DIR, filename)
+                dest_path = os.path.join(t_upload_dir, filename)
                 with open(dest_path, 'wb') as f:
                     f.write(file_bytes)
 
-                # Determine document type (auto-detect for unified /api/upload-document)
-                if parsed_path == '/api/upload-bill':
-                    doc_kind = 'bill'
-                elif parsed_path == '/api/upload-cn':
-                    doc_kind = 'cn'
-                elif parsed_path == '/api/upload-ledger':
-                    doc_kind = 'ledger'
-                else:
-                    try:
-                        doc_kind = classify_pdf_type(dest_path)
-                    except Exception as e:
-                        if os.path.exists(dest_path): os.remove(dest_path)
-                        self._send_json(200, {'success': False, 'error': f"Failed to inspect PDF: {str(e)}"})
+                try:
+                    # Determine document type (auto-detect for unified /api/upload-document)
+                    if parsed_path == '/api/upload-bill':
+                        doc_kind = 'bill'
+                    elif parsed_path == '/api/upload-cn':
+                        doc_kind = 'cn'
+                    elif parsed_path == '/api/upload-ledger':
+                        doc_kind = 'ledger'
+                    else:
+                        try:
+                            doc_kind = classify_pdf_type(dest_path)
+                        except Exception as e:
+                            self._send_json(200, {'success': False, 'error': f"Failed to inspect PDF: {str(e)}"})
+                            return
+
+                    if not doc_kind:
+                        self._send_json(200, {
+                            'success': False,
+                            'error': 'Unrecognized PDF format: Please upload an official GGL Tax Invoice, Credit Note, or Statement of Account PDF.'
+                        })
                         return
 
-                if not doc_kind:
-                    if os.path.exists(dest_path): os.remove(dest_path)
-                    self._send_json(200, {
-                        'success': False,
-                        'error': 'Unrecognized PDF format: Please upload an official GGL Tax Invoice, Credit Note, or Statement of Account PDF.'
-                    })
-                    return
+                    res = {'success': False, 'error': 'Unable to process document.'}
+                    if doc_kind == 'bill':
+                        try:
+                            inv = parse_invoice_pdf(dest_path)
+                        except Exception as e:
+                            res = {'success': False, 'error': f"Failed to parse invoice PDF: {str(e)}. Please check if file is damaged or password-protected."}
+                            inv = None
 
-                res = {'success': False, 'error': 'Unable to process document.'}
-                if doc_kind == 'bill':
-                    try:
-                        inv = parse_invoice_pdf(dest_path)
-                    except Exception as e:
-                        if os.path.exists(dest_path): os.remove(dest_path)
-                        res = {'success': False, 'error': f"Failed to parse invoice PDF: {str(e)}. Please check if file is damaged or password-protected."}
-                        inv = None
-
-                    if inv:
-                        inv_no = inv.get('invoice_no')
-                        if not inv_no:
-                            if os.path.exists(dest_path): os.remove(dest_path)
-                            res = {'success': False, 'error': 'Could not extract a valid invoice number from the uploaded PDF.'}
-                        elif inv_no in engine.invoices:
-                            if os.path.exists(dest_path): os.remove(dest_path)
-                            existing = engine.invoices[inv_no]
-                            res = {
-                                'success': False,
-                                'is_duplicate': True,
-                                'error': f"Duplicate Bill: Invoice #{inv_no} dated {existing.get('invoice_date')} (₹{existing.get('total_amount', 0):,.2f}) already exists in your records. Upload declined to protect ledger consistency."
-                            }
-                        else:
-                            engine.add_invoice(inv)
-                            generate_reconciliation_workbook(engine, EXCEL_PATH)
-                            shutil.copyfile(dest_path, os.path.join(PDF_STORE_DIR, f"{inv_no}.pdf"))
-                            up_date = datetime.now().strftime('%Y-%m-%d')
-                            inv_changes = [
-                                {'field': 'invoice_no', 'label': 'Invoice Number', 'old_value': '-', 'new_value': f"#{inv_no}"},
-                                {'field': 'invoice_date', 'label': 'Invoice Date', 'old_value': '-', 'new_value': inv.get('invoice_date', '-')},
-                                {'field': 'uploaded_on', 'label': 'Uploaded On', 'old_value': '-', 'new_value': up_date},
-                                {'field': 'total_amount', 'label': 'Total Billed Amount', 'old_value': '-', 'new_value': f"₹{inv.get('total_amount', 0):,.2f} ({inv.get('total_sqmm', 0):,.2f} sqmm)"},
-                            ]
-                            if inv.get('rates_assumed'):
-                                assumed_str = ', '.join(
-                                    f"Sr#{it.get('sr')} {it.get('mm')}mm {it.get('item_type')}: ₹{it.get('agreed_rate')}"
-                                    for it in inv.get('items', [])
+                        if inv:
+                            inv_no = inv.get('invoice_no')
+                            if not inv_no:
+                                res = {'success': False, 'error': 'Could not extract a valid invoice number from the uploaded PDF.'}
+                            elif inv_no in t_engine.invoices:
+                                existing = t_engine.invoices[inv_no]
+                                res = {
+                                    'success': False,
+                                    'is_duplicate': True,
+                                    'error': f"Duplicate Bill: Invoice #{inv_no} dated {existing.get('invoice_date')} (₹{existing.get('total_amount', 0):,.2f}) already exists in your records. Upload declined to protect ledger consistency."
+                                }
+                            else:
+                                t_engine.add_invoice(inv)
+                                generate_reconciliation_workbook(t_engine, ctx['excel_path'], firm_meta=ctx['meta'])
+                                shutil.copyfile(dest_path, os.path.join(t_pdf_dir, f"{inv_no}.pdf"))
+                                up_date = datetime.now().strftime('%Y-%m-%d')
+                                inv_changes = [
+                                    {'field': 'invoice_no', 'label': 'Invoice Number', 'old_value': '-', 'new_value': f"#{inv_no}"},
+                                    {'field': 'invoice_date', 'label': 'Invoice Date', 'old_value': '-', 'new_value': inv.get('invoice_date', '-')},
+                                    {'field': 'uploaded_on', 'label': 'Uploaded On', 'old_value': '-', 'new_value': up_date},
+                                    {'field': 'total_amount', 'label': 'Total Billed Amount', 'old_value': '-', 'new_value': f"₹{inv.get('total_amount', 0):,.2f} ({inv.get('total_sqmm', 0):,.2f} sqmm)"},
+                                ]
+                                if inv.get('rates_assumed'):
+                                    assumed_str = ', '.join(
+                                        f"Sr#{it.get('sr')} {it.get('mm')}mm {it.get('item_type')}: ₹{it.get('agreed_rate')}"
+                                        for it in inv.get('items', [])
+                                    )
+                                    inv_changes.append({
+                                        'field': 'assumed_rates',
+                                        'label': 'Auto-Applied Assumed Rate',
+                                        'old_value': 'None',
+                                        'new_value': f"{assumed_str} (Expected Cost ₹{inv.get('actual_total', 0):,.2f})",
+                                    })
+                                _, synced, sync_info = _record_and_sync(
+                                    user, 'UPLOAD_BILL', 'uploads', f"Invoice #{inv_no} ({inv.get('month_key', '')})",
+                                    f"Uploaded Invoice #{inv_no} (Invoice Date: {inv.get('invoice_date')}, Uploaded On: {up_date}, Amount: ₹{inv.get('total_amount', 0):,.2f}).",
+                                    changes=inv_changes,
+                                    sync_paths=['recon_state.json', f"pdf_store/{inv_no}.pdf"],
+                                    ctx=ctx,
+                                    client_ip=self._get_client_ip(),
                                 )
-                                inv_changes.append({
-                                    'field': 'assumed_rates',
-                                    'label': 'Auto-Applied Assumed Rate',
-                                    'old_value': 'None',
-                                    'new_value': f"{assumed_str} (Expected Cost ₹{inv.get('actual_total', 0):,.2f})",
-                                })
-                            _, synced, sync_info = _record_and_sync(
-                                user, 'UPLOAD_BILL', 'uploads', f"Invoice #{inv_no} ({inv.get('month_key', '')})",
-                                f"Uploaded Invoice #{inv_no} (Invoice Date: {inv.get('invoice_date')}, Uploaded On: {up_date}, Amount: ₹{inv.get('total_amount', 0):,.2f}).",
-                                changes=inv_changes,
-                                sync_paths=['recon_state.json', f"pdf_store/{inv_no}.pdf"],
-                                client_ip=self._get_client_ip(),
-                            )
-                            inv_in_ledger = any(
-                                e.get('type') == 'INV' and str(e.get('doc_no', '')).strip() == str(inv_no).strip()
-                                for e in (engine.ledger.get('entries', []) if engine.ledger else [])
-                            )
-                            res = {'success': True, 'detected_type': 'bill', 'invoice': inv, 'in_ledger': inv_in_ledger, 'cloud_synced': synced}
+                                inv_in_ledger = any(
+                                    e.get('type') == 'INV' and str(e.get('doc_no', '')).strip() == str(inv_no).strip()
+                                    for e in (t_engine.ledger.get('entries', []) if t_engine.ledger else [])
+                                )
+                                res = {'success': True, 'detected_type': 'bill', 'invoice': inv, 'in_ledger': inv_in_ledger, 'cloud_synced': synced}
 
-                elif doc_kind == 'cn':
-                    try:
-                        cn = parse_credit_note_pdf(dest_path)
-                    except Exception as e:
-                        if os.path.exists(dest_path): os.remove(dest_path)
-                        res = {'success': False, 'error': f"Failed to parse credit note PDF: {str(e)}. Please check if file is damaged or password-protected."}
-                        cn = None
+                    elif doc_kind == 'cn':
+                        try:
+                            cn = parse_credit_note_pdf(dest_path)
+                        except Exception as e:
+                            res = {'success': False, 'error': f"Failed to parse credit note PDF: {str(e)}. Please check if file is damaged or password-protected."}
+                            cn = None
 
-                    if cn:
-                        cn_no = cn.get('cn_no')
-                        if not cn_no:
-                            if os.path.exists(dest_path): os.remove(dest_path)
-                            res = {'success': False, 'error': 'Could not extract a valid credit note number from the uploaded PDF.'}
-                        elif cn_no in engine.credit_notes:
-                            if os.path.exists(dest_path): os.remove(dest_path)
-                            existing = engine.credit_notes[cn_no]
-                            res = {
-                                'success': False,
-                                'is_duplicate': True,
-                                'error': f"Duplicate Credit Note: CN #{cn_no} dated {existing.get('cn_date')} (₹{existing.get('total_amount', 0):,.2f}) already exists in your records. Upload declined to prevent duplicate credit entries."
-                            }
-                        else:
-                            engine.add_credit_note(cn)
-                            generate_reconciliation_workbook(engine, EXCEL_PATH)
-                            shutil.copyfile(dest_path, os.path.join(PDF_STORE_DIR, f"{cn_no}.pdf"))
-                            up_date = datetime.now().strftime('%Y-%m-%d')
-                            cn_changes = [
-                                {'field': 'cn_no', 'label': 'Credit Note Number', 'old_value': '-', 'new_value': f"#{cn_no}"},
-                                {'field': 'cn_date', 'label': 'CN Date', 'old_value': '-', 'new_value': cn.get('cn_date', '-')},
-                                {'field': 'uploaded_on', 'label': 'Uploaded On', 'old_value': '-', 'new_value': up_date},
-                                {'field': 'cn_type', 'label': 'Type / Ref Invoice', 'old_value': '-', 'new_value': f"{cn.get('cn_type', '-')} / {cn.get('ref_invoice') or cn.get('target_month') or '-'}"},
-                                {'field': 'total_amount', 'label': 'Credit Amount', 'old_value': '-', 'new_value': f"₹{cn.get('total_amount', 0):,.2f}"},
-                            ]
-                            _, synced, sync_info = _record_and_sync(
-                                user, 'UPLOAD_CN', 'uploads', f"CN #{cn_no} ({cn.get('cn_type', '')})",
-                                f"Uploaded Credit Note #{cn_no} (CN Date: {cn.get('cn_date')}, Uploaded On: {up_date}, Amount: ₹{cn.get('total_amount', 0):,.2f}).",
-                                changes=cn_changes,
-                                sync_paths=['recon_state.json', f"pdf_store/{cn_no}.pdf"],
-                                client_ip=self._get_client_ip(),
-                            )
-                            cn_in_ledger = any(
-                                e.get('type') == 'CNT' and str(e.get('doc_no', '')).strip() == str(cn_no).strip()
-                                for e in (engine.ledger.get('entries', []) if engine.ledger else [])
-                            )
-                            res = {'success': True, 'detected_type': 'cn', 'credit_note': cn, 'in_ledger': cn_in_ledger, 'cloud_synced': synced}
+                        if cn:
+                            cn_no = cn.get('cn_no')
+                            if not cn_no:
+                                res = {'success': False, 'error': 'Could not extract a valid credit note number from the uploaded PDF.'}
+                            elif cn_no in t_engine.credit_notes:
+                                existing = t_engine.credit_notes[cn_no]
+                                res = {
+                                    'success': False,
+                                    'is_duplicate': True,
+                                    'error': f"Duplicate Credit Note: CN #{cn_no} dated {existing.get('cn_date')} (₹{existing.get('total_amount', 0):,.2f}) already exists in your records. Upload declined to prevent duplicate credit entries."
+                                }
+                            else:
+                                t_engine.add_credit_note(cn)
+                                generate_reconciliation_workbook(t_engine, ctx['excel_path'], firm_meta=ctx['meta'])
+                                shutil.copyfile(dest_path, os.path.join(t_pdf_dir, f"{cn_no}.pdf"))
+                                up_date = datetime.now().strftime('%Y-%m-%d')
+                                cn_changes = [
+                                    {'field': 'cn_no', 'label': 'Credit Note Number', 'old_value': '-', 'new_value': f"#{cn_no}"},
+                                    {'field': 'cn_date', 'label': 'CN Date', 'old_value': '-', 'new_value': cn.get('cn_date', '-')},
+                                    {'field': 'uploaded_on', 'label': 'Uploaded On', 'old_value': '-', 'new_value': up_date},
+                                    {'field': 'cn_type', 'label': 'Type / Ref Invoice', 'old_value': '-', 'new_value': f"{cn.get('cn_type', '-')} / {cn.get('ref_invoice') or cn.get('target_month') or '-'}"},
+                                    {'field': 'total_amount', 'label': 'Credit Amount', 'old_value': '-', 'new_value': f"₹{cn.get('total_amount', 0):,.2f}"},
+                                ]
+                                _, synced, sync_info = _record_and_sync(
+                                    user, 'UPLOAD_CN', 'uploads', f"CN #{cn_no} ({cn.get('cn_type', '')})",
+                                    f"Uploaded Credit Note #{cn_no} (CN Date: {cn.get('cn_date')}, Uploaded On: {up_date}, Amount: ₹{cn.get('total_amount', 0):,.2f}).",
+                                    changes=cn_changes,
+                                    sync_paths=['recon_state.json', f"pdf_store/{cn_no}.pdf"],
+                                    ctx=ctx,
+                                    client_ip=self._get_client_ip(),
+                                )
+                                cn_in_ledger = any(
+                                    e.get('type') == 'CNT' and str(e.get('doc_no', '')).strip() == str(cn_no).strip()
+                                    for e in (t_engine.ledger.get('entries', []) if t_engine.ledger else [])
+                                )
+                                res = {'success': True, 'detected_type': 'cn', 'credit_note': cn, 'in_ledger': cn_in_ledger, 'cloud_synced': synced}
 
-                else: # ledger
-                    try:
-                        ledger_data = parse_ledger_pdf(dest_path)
-                    except Exception as e:
-                        if os.path.exists(dest_path): os.remove(dest_path)
-                        res = {'success': False, 'error': f"Failed to parse ledger statement PDF: {str(e)}. Please check if file is damaged or password-protected."}
-                        ledger_data = None
+                    else:  # ledger
+                        try:
+                            ledger_data = parse_ledger_pdf(dest_path)
+                        except Exception as e:
+                            res = {'success': False, 'error': f"Failed to parse ledger statement PDF: {str(e)}. Please check if file is damaged or password-protected."}
+                            ledger_data = None
 
-                    if ledger_data:
-                        existing_entries = engine.ledger.get('entries', []) if engine.ledger else []
-                        new_entries = ledger_data.get('entries', [])
-                        
-                        if not new_entries:
-                            if os.path.exists(dest_path): os.remove(dest_path)
-                            res = {'success': False, 'error': 'Could not extract valid ledger transactions from the uploaded PDF.'}
-                        elif existing_entries and existing_entries == new_entries:
-                            if os.path.exists(dest_path): os.remove(dest_path)
-                            last_dt = existing_entries[-1].get('date', '')
-                            res = {
-                                'success': False,
-                                'is_duplicate': True,
-                                'error': f"Identical Statement: This statement already contains all {len(existing_entries)} transactions up to {last_dt} (Closing Balance: ₹{engine.ledger.get('closing_balance', 0):,.2f}). No new entries found."
-                            }
-                        elif existing_entries and len(new_entries) < len(existing_entries) and all(e in existing_entries for e in new_entries):
-                            if os.path.exists(dest_path): os.remove(dest_path)
-                            last_dt = existing_entries[-1].get('date', '')
-                            res = {
-                                'success': False,
-                                'is_duplicate': True,
-                                'error': f"Older Statement Detected: The uploaded statement only has {len(new_entries)} transactions, while your active ledger already has {len(existing_entries)} transactions up to {last_dt}. Upload declined to prevent rolling back newer records."
-                            }
-                        else:
-                            prev_cnt = len(existing_entries)
-                            prev_cb = engine.ledger.get('closing_balance', 0.0) if engine.ledger else 0.0
-                            diff_count = max(0, len(new_entries) - prev_cnt)
-                            engine.set_ledger(ledger_data)
-                            generate_reconciliation_workbook(engine, EXCEL_PATH)
-                            shutil.copyfile(dest_path, os.path.join(PDF_STORE_DIR, "GGL_LEDGER_26_27.pdf"))
-                            history_name = f"GGL_LEDGER_26_27_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
-                            shutil.copyfile(dest_path, os.path.join(PDF_STORE_DIR, history_name))
-                            
-                            cb = ledger_data.get('closing_balance', 0.0)
-                            cb_str = f"-₹{abs(cb):,.2f} Cr" if cb < 0 else f"₹{cb:,.2f} Dr"
-                            prev_cb_str = f"-₹{abs(prev_cb):,.2f} Cr" if prev_cb < 0 else f"₹{prev_cb:,.2f} Dr"
-                            up_date = datetime.now().strftime('%Y-%m-%d')
-                            audit_rpt = engine.get_audit_report()
-                            m_invs = audit_rpt.get('missing_invs', [])
-                            m_cns = audit_rpt.get('missing_cns', [])
-                            pending_parts = []
-                            if m_invs:
-                                pending_parts.append(f"{len(m_invs)} Invoice(s): {', '.join('#' + str(x.get('doc_no')) for x in m_invs)}")
-                            if m_cns:
-                                pending_parts.append(f"{len(m_cns)} Credit Note(s): {', '.join('#' + str(x.get('doc_no')) for x in m_cns)}")
-                            pending_suffix = f" Pending upload — {'; '.join(pending_parts)}." if pending_parts else " All invoices & credit notes matched!"
-                            msg = (
-                                f"GGL Statement updated successfully! {diff_count} new transaction(s) incorporated. Updated closing balance: {cb_str}.{pending_suffix}"
-                                if diff_count > 0
-                                else f"GGL Statement of Account updated successfully with {len(new_entries)} transactions.{pending_suffix}"
-                            )
-                            led_changes = [
-                                {'field': 'uploaded_on', 'label': 'Uploaded On', 'old_value': '-', 'new_value': up_date},
-                                {'field': 'tx_count', 'label': 'Ledger Transactions', 'old_value': str(prev_cnt), 'new_value': str(len(new_entries))},
-                                {'field': 'closing_balance', 'label': 'Closing Balance', 'old_value': prev_cb_str, 'new_value': cb_str},
-                            ]
-                            _, synced, sync_info = _record_and_sync(
-                                user, 'UPLOAD_LEDGER', 'uploads', 'GGL Official Statement (FY 26-27)',
-                                msg,
-                                changes=led_changes,
-                                sync_paths=['recon_state.json', 'pdf_store/GGL_LEDGER_26_27.pdf', f"pdf_store/{history_name}"],
-                                client_ip=self._get_client_ip(),
-                            )
-                            res = {'success': True, 'detected_type': 'ledger', 'ledger': ledger_data, 'message': msg, 'cloud_synced': synced}
+                        if ledger_data:
+                            existing_entries = t_engine.ledger.get('entries', []) if t_engine.ledger else []
+                            new_entries = ledger_data.get('entries', [])
+
+                            if not new_entries:
+                                res = {'success': False, 'error': 'Could not extract valid ledger transactions from the uploaded PDF.'}
+                            elif existing_entries and existing_entries == new_entries:
+                                last_dt = existing_entries[-1].get('date', '')
+                                res = {
+                                    'success': False,
+                                    'is_duplicate': True,
+                                    'error': f"Identical Statement: This statement already contains all {len(existing_entries)} transactions up to {last_dt} (Closing Balance: ₹{t_engine.ledger.get('closing_balance', 0):,.2f}). No new entries found."
+                                }
+                            elif existing_entries and len(new_entries) < len(existing_entries) and all(e in existing_entries for e in new_entries):
+                                last_dt = existing_entries[-1].get('date', '')
+                                res = {
+                                    'success': False,
+                                    'is_duplicate': True,
+                                    'error': f"Older Statement Detected: The uploaded statement only has {len(new_entries)} transactions, while your active ledger already has {len(existing_entries)} transactions up to {last_dt}. Upload declined to prevent rolling back newer records."
+                                }
+                            else:
+                                prev_cnt = len(existing_entries)
+                                prev_cb = t_engine.ledger.get('closing_balance', 0.0) if t_engine.ledger else 0.0
+                                diff_count = max(0, len(new_entries) - prev_cnt)
+                                root_sync = []
+                                parsed_cno = (ledger_data.get('customer_no') or '').strip()
+                                if parsed_cno and not ctx['meta'].get('customer_no'):
+                                    upd_f, _ = tenant_manager.update_firm(ctx['firm_id'], customer_no=parsed_cno)
+                                    if upd_f:
+                                        ctx['meta'] = upd_f
+                                        root_sync.append('firms.json')
+
+                                t_engine.set_ledger(ledger_data)
+                                generate_reconciliation_workbook(t_engine, ctx['excel_path'], firm_meta=ctx['meta'])
+                                shutil.copyfile(dest_path, os.path.join(t_pdf_dir, "GGL_LEDGER_26_27.pdf"))
+                                history_name = f"GGL_LEDGER_26_27_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+                                shutil.copyfile(dest_path, os.path.join(t_pdf_dir, history_name))
+
+                                cb = ledger_data.get('closing_balance', 0.0)
+                                cb_str = f"-₹{abs(cb):,.2f} Cr" if cb < 0 else f"₹{cb:,.2f} Dr"
+                                prev_cb_str = f"-₹{abs(prev_cb):,.2f} Cr" if prev_cb < 0 else f"₹{prev_cb:,.2f} Dr"
+                                up_date = datetime.now().strftime('%Y-%m-%d')
+                                audit_rpt = t_engine.get_audit_report()
+                                m_invs = audit_rpt.get('missing_invs', [])
+                                m_cns = audit_rpt.get('missing_cns', [])
+                                pending_parts = []
+                                if m_invs:
+                                    pending_parts.append(f"{len(m_invs)} Invoice(s): {', '.join('#' + str(x.get('doc_no')) for x in m_invs)}")
+                                if m_cns:
+                                    pending_parts.append(f"{len(m_cns)} Credit Note(s): {', '.join('#' + str(x.get('doc_no')) for x in m_cns)}")
+                                pending_suffix = f" Pending upload — {'; '.join(pending_parts)}." if pending_parts else " All invoices & credit notes matched!"
+                                msg = (
+                                    f"GGL Statement updated successfully! {diff_count} new transaction(s) incorporated. Updated closing balance: {cb_str}.{pending_suffix}"
+                                    if diff_count > 0
+                                    else f"GGL Statement of Account updated successfully with {len(new_entries)} transactions.{pending_suffix}"
+                                )
+                                led_changes = [
+                                    {'field': 'uploaded_on', 'label': 'Uploaded On', 'old_value': '-', 'new_value': up_date},
+                                    {'field': 'tx_count', 'label': 'Ledger Transactions', 'old_value': str(prev_cnt), 'new_value': str(len(new_entries))},
+                                    {'field': 'closing_balance', 'label': 'Closing Balance', 'old_value': prev_cb_str, 'new_value': cb_str},
+                                ]
+                                _, synced, sync_info = _record_and_sync(
+                                    user, 'UPLOAD_LEDGER', 'uploads', 'GGL Official Statement (FY 26-27)',
+                                    msg,
+                                    changes=led_changes,
+                                    sync_paths=['recon_state.json', 'pdf_store/GGL_LEDGER_26_27.pdf', f"pdf_store/{history_name}"],
+                                    ctx=ctx,
+                                    root_sync_paths=root_sync,
+                                    client_ip=self._get_client_ip(),
+                                )
+                                res = {'success': True, 'detected_type': 'ledger', 'ledger': ledger_data, 'message': msg, 'cloud_synced': synced}
+                finally:
+                    if os.path.exists(dest_path):
+                        try:
+                            os.remove(dest_path)
+                        except Exception:
+                            pass
 
             self._send_json(200, res)
         else:

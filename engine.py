@@ -6,10 +6,11 @@ import threading
 from datetime import datetime
 
 class ReconEngine:
-    def __init__(self, data_file=None):
+    def __init__(self, data_file=None, firm_id='mehta_impex'):
         base_dir = os.path.dirname(os.path.abspath(__file__))
         default_data_file = os.path.join(base_dir, 'data', 'recon_state.json')
         self.data_file = data_file or os.environ.get('DATA_FILE', default_data_file)
+        self.firm_id = (firm_id or 'mehta_impex').strip().lower()
         self.lock = threading.RLock()
         self.invoices = {}       # inv_no -> invoice dict
         self.credit_notes = {}   # cn_no -> cn dict
@@ -840,14 +841,26 @@ class ReconEngine:
         }
 
     def get_cd_tracker_data(self):
-        payment_map = {
-            '2026200000536': {'date': '29-04-2026', 'amt': 350000.0, 'ref': 'INFT/044225448251', 'cn': '2026600001590', 'rcvd': 11588.78, 'note': ''},
-            '2026200001303': {'date': '22-05-2026', 'amt': 1040000.0, 'ref': 'NFT/044504998061 (7.9L + 2.5L)', 'cn': '2026600002137', 'rcvd': 29758.42, 'note': ''},
-            '2026200002138': {'date': '19-06-2026', 'amt': 720000.0, 'ref': 'NFT/044826690391 (4.5L + 2L + 70K)', 'cn': '2026600004600', 'rcvd': 22062.46, 'note': ''},
-            '2026200003174': {'date': '22-07-2026', 'amt': 1240000.0, 'ref': 'NFT/045217857741 (5.9L + 5L + 1.5L)', 'cn': '2026600006986', 'rcvd': 33181.98, 'note': 'Part of combined July CN 2026600006986'},
-            '2026200003536': {'date': '31-07-2026', 'amt': 1207029.0, 'ref': 'NFT/045314572981 (8L + 3.5L + 57K)', 'cn': '2026600006986', 'rcvd': 35947.14, 'note': 'Part of combined July CN 2026600006986'},
-            '2026200004977': {'date': '20-09-2026', 'amt': 940454.0, 'ref': 'NFT Payment', 'cn': '2026600009732', 'rcvd': 23692.04, 'note': 'Sept CD CN #2026600009732 credited'},
-        }
+        if self.firm_id == 'mehta_impex':
+            payment_map = {
+                '2026200000536': {'date': '29-04-2026', 'amt': 350000.0, 'ref': 'INFT/044225448251', 'cn': '2026600001590', 'rcvd': 11588.78, 'note': ''},
+                '2026200001303': {'date': '22-05-2026', 'amt': 1040000.0, 'ref': 'NFT/044504998061 (7.9L + 2.5L)', 'cn': '2026600002137', 'rcvd': 29758.42, 'note': ''},
+                '2026200002138': {'date': '19-06-2026', 'amt': 720000.0, 'ref': 'NFT/044826690391 (4.5L + 2L + 70K)', 'cn': '2026600004600', 'rcvd': 22062.46, 'note': ''},
+                '2026200003174': {'date': '22-07-2026', 'amt': 1240000.0, 'ref': 'NFT/045217857741 (5.9L + 5L + 1.5L)', 'cn': '2026600006986', 'rcvd': 33181.98, 'note': 'Part of combined July CN 2026600006986'},
+                '2026200003536': {'date': '31-07-2026', 'amt': 1207029.0, 'ref': 'NFT/045314572981 (8L + 3.5L + 57K)', 'cn': '2026600006986', 'rcvd': 35947.14, 'note': 'Part of combined July CN 2026600006986'},
+                '2026200004977': {'date': '20-09-2026', 'amt': 940454.0, 'ref': 'NFT Payment', 'cn': '2026600009732', 'rcvd': 23692.04, 'note': 'Sept CD CN #2026600009732 credited'},
+            }
+            known_rd_cns = {
+                '2026200000536': '2026600000898',
+                '2026200001303': '2026600001881',
+                '2026200002138': '2026600004371',
+                '2026200003174': '2026600006714',
+                '2026200003536': '2026600006825',
+                '2026200004977': '2026600009498',
+            }
+        else:
+            payment_map = {}
+            known_rd_cns = {}
 
         def parse_date_safe(d_str):
             if not d_str or d_str == '-': return None
@@ -855,15 +868,6 @@ class ReconEngine:
                 try: return datetime.strptime(d_str.strip(), fmt)
                 except: pass
             return None
-
-        known_rd_cns = {
-            '2026200000536': '2026600000898',
-            '2026200001303': '2026600001881',
-            '2026200002138': '2026600004371',
-            '2026200003174': '2026600006714',
-            '2026200003536': '2026600006825',
-            '2026200004977': '2026600009498',
-        }
 
         tracker = []
         for inv_no, inv in sorted(self.invoices.items(), key=lambda x: x[1].get('invoice_date', '')):
@@ -980,49 +984,67 @@ class ReconEngine:
         errors = []
         checks = []
 
-        # 1. Invoice-Referenced CN Exclusivity Check
-        fe_3242 = self.credit_notes.get('2026600003242')
-        fe_3242_pass = bool(fe_3242 and fe_3242.get('ref_invoice') == '2026200001303' and fe_3242.get('target_month') == '2026-05')
-        if not fe_3242_pass and fe_3242:
-            errors.append(f"Safety Violation: CN #2026600003242 ref={fe_3242.get('ref_invoice')}, target={fe_3242.get('target_month')} (expected 2026200001303 / 2026-05)")
-        checks.append({
-            'name': 'F&E CN #3242 Exclusive May Attribution',
-            'status': 'PASS' if fe_3242_pass else 'FAIL',
-            'detail': 'CN #3242 bound exclusively to May Invoice #2026200001303'
-        })
+        # 1-3. Primary Firm (Mehta Impex) Explicit Historical Attribution Checks
+        if self.firm_id == 'mehta_impex':
+            fe_3242 = self.credit_notes.get('2026600003242')
+            fe_3242_pass = bool(fe_3242 and fe_3242.get('ref_invoice') == '2026200001303' and fe_3242.get('target_month') == '2026-05')
+            if not fe_3242_pass and fe_3242:
+                errors.append(f"Safety Violation: CN #2026600003242 ref={fe_3242.get('ref_invoice')}, target={fe_3242.get('target_month')} (expected 2026200001303 / 2026-05)")
+            checks.append({
+                'name': 'F&E CN #3242 Exclusive May Attribution',
+                'status': 'PASS' if fe_3242_pass else 'FAIL',
+                'detail': 'CN #3242 bound exclusively to May Invoice #2026200001303'
+            })
 
-        fe_6041 = self.credit_notes.get('2026600006041')
-        fe_6041_pass = bool(fe_6041 and fe_6041.get('ref_invoice') == '2026200002138' and fe_6041.get('target_month') == '2026-06')
-        if not fe_6041_pass and fe_6041:
-            errors.append(f"Safety Violation: CN #2026600006041 ref={fe_6041.get('ref_invoice')}, target={fe_6041.get('target_month')} (expected 2026200002138 / 2026-06)")
-        checks.append({
-            'name': 'F&E CN #6041 Exclusive June Attribution',
-            'status': 'PASS' if fe_6041_pass else 'FAIL',
-            'detail': 'CN #6041 bound exclusively to June Invoice #2026200002138'
-        })
+            fe_6041 = self.credit_notes.get('2026600006041')
+            fe_6041_pass = bool(fe_6041 and fe_6041.get('ref_invoice') == '2026200002138' and fe_6041.get('target_month') == '2026-06')
+            if not fe_6041_pass and fe_6041:
+                errors.append(f"Safety Violation: CN #2026600006041 ref={fe_6041.get('ref_invoice')}, target={fe_6041.get('target_month')} (expected 2026200002138 / 2026-06)")
+            checks.append({
+                'name': 'F&E CN #6041 Exclusive June Attribution',
+                'status': 'PASS' if fe_6041_pass else 'FAIL',
+                'detail': 'CN #6041 bound exclusively to June Invoice #2026200002138'
+            })
 
-        # 2. May Boosters Verification (#2285 & #2420)
-        cn_2285 = self.credit_notes.get('2026600002285')
-        cn_2420 = self.credit_notes.get('2026600002420')
-        b_pass = bool(cn_2285 and cn_2285.get('target_month') == '2026-05' and cn_2420 and cn_2420.get('target_month') == '2026-05')
-        if not b_pass:
-            errors.append(f"Safety Violation: May Booster CNs target_month is invalid (#2285: {cn_2285.get('target_month') if cn_2285 else None}, #2420: {cn_2420.get('target_month') if cn_2420 else None})")
-        checks.append({
-            'name': 'May Boosters Attribution (#2285 & #2420)',
-            'status': 'PASS' if b_pass else 'FAIL',
-            'detail': 'May Booster CNs allocated strictly to May 2026 (earned period MAY26)'
-        })
+            cn_2285 = self.credit_notes.get('2026600002285')
+            cn_2420 = self.credit_notes.get('2026600002420')
+            b_pass = bool(cn_2285 and cn_2285.get('target_month') == '2026-05' and cn_2420 and cn_2420.get('target_month') == '2026-05')
+            if not b_pass:
+                errors.append(f"Safety Violation: May Booster CNs target_month is invalid (#2285: {cn_2285.get('target_month') if cn_2285 else None}, #2420: {cn_2420.get('target_month') if cn_2420 else None})")
+            checks.append({
+                'name': 'May Boosters Attribution (#2285 & #2420)',
+                'status': 'PASS' if b_pass else 'FAIL',
+                'detail': 'May Booster CNs allocated strictly to May 2026 (earned period MAY26)'
+            })
 
-        # 3. June Booster Verification (#4784)
-        cn_4784 = self.credit_notes.get('2026600004784')
-        j_pass = bool(cn_4784 and cn_4784.get('target_month') == '2026-06')
-        if not j_pass and cn_4784:
-            errors.append(f"Safety Violation: CN #2026600004784 target_month is '{cn_4784.get('target_month')}', expected '2026-06'")
-        checks.append({
-            'name': 'June Booster Attribution (#4784)',
-            'status': 'PASS' if j_pass else 'FAIL',
-            'detail': 'June Booster CN #4784 allocated strictly to June 2026 (earned period JUN 2)'
-        })
+            cn_4784 = self.credit_notes.get('2026600004784')
+            j_pass = bool(cn_4784 and cn_4784.get('target_month') == '2026-06')
+            if not j_pass and cn_4784:
+                errors.append(f"Safety Violation: CN #2026600004784 target_month is '{cn_4784.get('target_month')}', expected '2026-06'")
+            checks.append({
+                'name': 'June Booster Attribution (#4784)',
+                'status': 'PASS' if j_pass else 'FAIL',
+                'detail': 'June Booster CN #4784 allocated strictly to June 2026 (earned period JUN 2)'
+            })
+        else:
+            ref_cns = [c for c in self.credit_notes.values() if c.get('ref_invoice')]
+            ref_mismatch = []
+            for c in ref_cns:
+                ref_i = c.get('ref_invoice', '')
+                matched_inv = next((inv for ino, inv in self.invoices.items() if ref_i in ino or ino in ref_i), None)
+                if matched_inv and matched_inv.get('month_key') != c.get('target_month'):
+                    ref_mismatch.append(c.get('cn_no'))
+            checks.append({
+                'name': 'Invoice-Referenced CN Exclusivity',
+                'status': 'PASS' if not ref_mismatch else 'FAIL',
+                'detail': f"{len(ref_cns)} referenced CN(s) mapped strictly to matching invoice months" if not ref_mismatch else f"Mismatch on CNs: {', '.join(ref_mismatch)}"
+            })
+            unrated_invs = [ino for ino, inv in self.invoices.items() if not inv.get('has_rates')]
+            checks.append({
+                'name': 'Invoice Rate Calculation Completeness',
+                'status': 'PASS' if not unrated_invs else 'FAIL',
+                'detail': f"All {len(self.invoices)} uploaded invoice(s) calculated" if not unrated_invs else f"Missing rates on: {', '.join(unrated_invs)}"
+            })
 
         # 4. Zero Duplicate Allocations Check
         m_recon = self.get_monthly_reconciliation()

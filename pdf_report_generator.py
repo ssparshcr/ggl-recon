@@ -24,17 +24,19 @@ def fmt_sqmm(v):
         return "-"
     return f"{float(v):,.1f}"
 
-def generate_monthly_claim_pdf(engine, output_path):
+def generate_monthly_claim_pdf(engine, output_path, firm_meta=None):
     """
     Generates a clean, high-contrast, strictly 1-page Official Rate Difference
     and Cash Discount Claim Statement for submission to Gujarat Guardian Limited (GGL).
-    
-    Customized per requirements:
-    - NO Statement Balance.
-    - NO Total Billed Amount.
-    - NO Rate Difference Credited.
-    - Strictly focused on the claim: Month, Discussed Rates, RD Received in Rate, Remaining RD Pending, and CD Pending.
     """
+    fmeta = firm_meta or {}
+    firm_id = (fmeta.get('firm_id') or getattr(engine, 'firm_id', 'mehta_impex') or 'mehta_impex').strip().lower()
+    firm_name = (fmeta.get('firm_name') or 'Mehta Impex').strip()
+    firm_tagline = (fmeta.get('tagline') or 'Commercial Flat Glass & Mirror Partner').strip()
+    fy_label = (fmeta.get('fy_label') or 'FY 2026–27').strip()
+    supplier_name = (fmeta.get('supplier_name') or 'Gujarat Guardian Limited (GGL)').strip()
+    is_primary = (firm_id == 'mehta_impex')
+
     doc = SimpleDocTemplate(
         output_path,
         pagesize=A4,
@@ -130,11 +132,11 @@ def generate_monthly_claim_pdf(engine, output_path):
     # 1. Document Header
     header_data = [
         [
-            Paragraph("<b>MEHTA IMPEX</b><br/><font size='8' color='#475569'>Commercial Flat Glass & Mirror Distribution | Vadodara, Gujarat</font>", title_style),
+            Paragraph(f"<b>{firm_name.upper()}</b><br/><font size='8' color='#475569'>{firm_tagline}</font>", title_style),
             Paragraph(
                 "<div align='right'><font size='11' color='#0284C7'><b>RATE DIFFERENCE & CD CLAIM REPORT</b></font><br/>"
-                f"<font size='8' color='#475569'><b>Period:</b> FY 2026–27 | <b>Date:</b> {datetime.now().strftime('%d-%b-%Y')}<br/>"
-                "<b>Supplier:</b> Gujarat Guardian Limited (GGL)</font></div>",
+                f"<font size='8' color='#475569'><b>Period:</b> {fy_label} | <b>Date:</b> {datetime.now().strftime('%d-%b-%Y')}<br/>"
+                f"<b>Supplier:</b> {supplier_name}</font></div>",
                 sub_style
             )
         ]
@@ -177,7 +179,7 @@ def generate_monthly_claim_pdf(engine, output_path):
         [
             Paragraph(rd_kpi_html, td_left),
             Paragraph(f"<font size='7' color='#64748B'><b>CASH DISCOUNT (3%) SHORTFALL</b></font><br/><font size='11.5' color='#DC2626'><b>{fmt_cur(tot_cd_shortfall)}</b></font><br/><font size='6.5' color='#DC2626'>Prompt Payment Shortfall Due</font>", td_left),
-            Paragraph(f"<font size='7' color='#64748B'><b>TOTAL PENDING CLAIM FROM GGL</b></font><br/><font size='11.5' color='#0284C7'><b>{fmt_cur(tot_cd_shortfall)}</b></font><br/><font size='6.5' color='#0284C7'>Prompt Payment Recovery Due</font>", td_left),
+            Paragraph(f"<font size='7' color='#64748B'><b>TOTAL PENDING CLAIM FROM GGL</b></font><br/><font size='11.5' color='#0284C7'><b>{fmt_cur(tot_claim_due)}</b></font><br/><font size='6.5' color='#0284C7'>RD + CD Net Recovery Due</font>", td_left),
         ]
     ]
     t_kpi = Table(kpi_data, colWidths=[179, 180, 180])
@@ -195,7 +197,7 @@ def generate_monthly_claim_pdf(engine, output_path):
     story.append(Spacer(1, 10))
 
     # 3. Main Streamlined Table (Simple: Month, Discussed Rate, Remaining RD & CD)
-    story.append(Paragraph("<b>Month-wise Rate Difference & Cash Discount Claim Statement (FY 2026–27)</b>", ParagraphStyle('THead', fontName='Helvetica-Bold', fontSize=10, textColor=colors.HexColor('#0F172A'))))
+    story.append(Paragraph(f"<b>Month-wise Rate Difference & Cash Discount Claim Statement ({fy_label})</b>", ParagraphStyle('THead', fontName='Helvetica-Bold', fontSize=10, textColor=colors.HexColor('#0F172A'))))
     story.append(Spacer(1, 4))
 
     # 6 Clean, spacious columns (Sum = 539 pt)
@@ -288,7 +290,7 @@ def generate_monthly_claim_pdf(engine, output_path):
             rd_rate = f"<font size='7.5' color='#059669'><b>{fmt_cur(rd_settled)}</b></font>" if rd_settled > 0 else "-"
 
         # Status & Settlement Description considering extra credits received
-        if m_key == '2026-08':
+        if is_primary and m_key == '2026-08':
             month_label = "August 2026<br/><font size='6.5' color='#64748B'>Jul Settlement Month</font>"
             items_label = "<font size='7.5' color='#475569'>CNs #7765, #7892</font><br/><font size='6.5' color='#64748B'>-</font>"
             rates_label = "<font size='7.5' color='#475569'>Jul ARD Clearance</font>"
@@ -296,11 +298,11 @@ def generate_monthly_claim_pdf(engine, output_path):
         elif net_diff < -10:
             rd_pend_str = f"<font color='#059669'><b>+{fmt_cur(abs(net_diff))} Cr</b></font><br/><font size='6' color='#059669'>Extra Credit (Settles Prior)</font>"
         elif net_diff > 10:
-            if m_key == '2026-07':
+            if is_primary and m_key == '2026-07':
                 rd_pend_str = f"<font color='#DC2626'><b>{fmt_cur(net_diff)}</b></font><br/><font size='6' color='#059669'>Settled in Aug (Net: Rs. 437.60)</font>"
-            elif m_key == '2026-04':
+            elif is_primary and m_key == '2026-04':
                 rd_pend_str = f"<font color='#DC2626'><b>{fmt_cur(net_diff)}</b></font><br/><font size='6' color='#059669'>Settled via Jun Extra Credit</font>"
-            elif m_key == '2026-05':
+            elif is_primary and m_key == '2026-05':
                 rd_pend_str = f"<font color='#DC2626'><b>{fmt_cur(net_diff)}</b></font><br/><font size='6' color='#059669'>Settled via Jun/Sep Extra</font>"
             else:
                 rd_pend_str = f"<font color='#DC2626'><b>{fmt_cur(net_diff)}</b></font>"
@@ -322,12 +324,16 @@ def generate_monthly_claim_pdf(engine, output_path):
         ])
 
     # Totals Row
+    if net_rd_position >= 0:
+        tot_rd_status = f"<font color='#059669'><b>Rs. 0.00 (100% Settled)</b></font><br/><font size='6' color='#059669'>+{fmt_cur(net_rd_position)} Net Extra Credit</font>"
+    else:
+        tot_rd_status = f"<font color='#DC2626'><b>{fmt_cur(abs(net_rd_position))} Claim Pending</b></font>"
     rows.append([
-        Paragraph("<b>TOTAL (FY 2026-27)</b>", td_left),
+        Paragraph(f"<b>TOTAL ({fy_label})</b>", td_left),
         Paragraph(f"<b>{tot_sqmm:,.1f} SQMM</b>", td_left),
         Paragraph("<b>Agreed Benchmarks</b>", td_left),
         Paragraph("<b>-</b>", td_right_bold),
-        Paragraph(f"<font color='#059669'><b>Rs. 0.00 (100% Settled)</b></font><br/><font size='6' color='#059669'>+{fmt_cur(net_rd_position)} Net Extra Credit</font>", td_right),
+        Paragraph(tot_rd_status, td_right),
         Paragraph(f"<font color='#DC2626'><b>{fmt_cur(tot_cd_shortfall)}</b></font>", td_right_red),
     ])
 
@@ -351,13 +357,17 @@ def generate_monthly_claim_pdf(engine, output_path):
     story.append(Spacer(1, 14))
 
     # 4. Commercial Claim Summary Callout Box (Clean & Direct)
+    if net_rd_position >= 0:
+        rd_claim_line = f"• <b>Remaining Rate Difference (RD) Pending Claim:</b> <font color='#059669'><b>Rs. 0.00 Pending (100% Settled)</b></font>. Total RD/ARD credited across {fy_label} is {fmt_cur(tot_settled)} against {fmt_cur(tot_diff)} discussed diff, yielding <font color='#059669'><b>+{fmt_cur(net_rd_position)} surplus credit</b></font> in our favor.<br/>"
+    else:
+        rd_claim_line = f"• <b>Remaining Rate Difference (RD) Pending Claim:</b> <font color='#DC2626'><b>{fmt_cur(tot_rd_pending)} Pending</b></font>. Total RD/ARD credited across {fy_label} is {fmt_cur(tot_settled)} against {fmt_cur(tot_diff)} discussed diff.<br/>"
     claim_box = [
         [
             Paragraph(
                 "<font size='8.5' color='#0F172A'><b>COMMERCIAL CLAIM PAYABLE BY GUJARAT GUARDIAN LIMITED:</b></font><br/>"
                 "<font size='8' color='#334155'>"
-                f"• <b>Remaining Rate Difference (RD) Pending Claim:</b> <font color='#059669'><b>Rs. 0.00 Pending (100% Settled)</b></font>. Total RD/ARD credited by GGL across FY 26–27 is {fmt_cur(tot_settled)} against {fmt_cur(tot_diff)} discussed diff, yielding <font color='#059669'><b>+{fmt_cur(net_rd_position)} surplus credit</b></font> in our favor (including August settlement of July RD).<br/>"
-                f"• <b>Total Cash Discount (CD 3%) Pending Claim:</b> <font color='#DC2626'><b>{fmt_cur(tot_cd_shortfall)}</b></font> (Prompt payment discount shortfall on dispatches across FY 2026–27)."
+                f"{rd_claim_line}"
+                f"• <b>Total Cash Discount (CD 3%) Pending Claim:</b> <font color='#DC2626'><b>{fmt_cur(tot_cd_shortfall)}</b></font> (Prompt payment discount shortfall across {fy_label})."
                 "</font>",
                 td_left
             ),
@@ -397,7 +407,7 @@ def generate_monthly_claim_pdf(engine, output_path):
             ),
             Paragraph(
                 "<div align='center'>"
-                "<b>For MEHTA IMPEX</b><br/><br/><br/><br/>"
+                f"<b>For {firm_name.upper()}</b><br/><br/><br/><br/>"
                 "_______________________________<br/>"
                 "<b>Authorized Signatory</b><br/>"
                 "<font size='6.5' color='#64748B'>Accounts & Audit Department</font>"

@@ -346,6 +346,20 @@ def parse_ledger_pdf(pdf_path):
     entries = []
     opening_bal = 0.0
     closing_bal = 0.0
+    customer_no = ''
+    customer_name = ''
+    period_str = ''
+
+    cno_m = re.search(r'Customer No:\s*([^\n\r]+)', full_text)
+    if cno_m:
+        customer_no = cno_m.group(1).strip()
+        # Next line on GGL statements is typically the customer firm name
+        after_lines = [l.strip() for l in full_text[cno_m.end():].splitlines() if l.strip()]
+        if after_lines and not after_lines[0].upper().startswith(('PHONE', 'CONTACT', 'PRINTED', 'STATEMENT')):
+            customer_name = after_lines[0]
+    per_m = re.search(r'Period From:\s*([^\n\r]+)', full_text)
+    if per_m:
+        period_str = re.sub(r'\s+', ' ', per_m.group(1)).strip()
     
     # Opening balance
     ob_m = re.search(r'Opening Balance\s+([-\d,]+\.?\d*)', full_text)
@@ -378,6 +392,9 @@ def parse_ledger_pdf(pdf_path):
     return {
         'opening_balance': opening_bal,
         'closing_balance': closing_bal,
+        'customer_no': customer_no,
+        'customer_name': customer_name,
+        'period': period_str,
         'entries': entries,
         'source_file': os.path.basename(pdf_path)
     }
