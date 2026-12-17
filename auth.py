@@ -47,6 +47,7 @@ class AuthManager:
         self.lock = threading.RLock()
         self.users = {}
         self.sessions = {}
+        self.reset_tokens = {}  # sha256(token) -> {firm_id, username, purpose, expires_ts, created_at}
         self.failed_attempts = {}  # key -> list of failure timestamps
         self.max_failed_attempts = 10
         self.rate_limit_window = 300  # 5 minutes
@@ -72,7 +73,9 @@ class AuthManager:
             if os.path.exists(self.users_file):
                 try:
                     with open(self.users_file, 'r') as f:
-                        raw_users = json.load(f).get('users', {})
+                        u_file_json = json.load(f)
+                        raw_users = u_file_json.get('users', {})
+                        self.reset_tokens = dict(u_file_json.get('reset_tokens', {}) or {})
                     normalized = {}
                     for k, u in raw_users.items():
                         if not isinstance(u, dict):
@@ -139,13 +142,21 @@ class AuthManager:
                 'created_at': now_iso,
                 'last_login': None,
             }
-        self._atomic_write(self.users_file, {'users': self.users, 'updated_at': now_iso})
+        self._atomic_write(self.users_file, {'users': self.users, 'reset_tokens': self.reset_tokens, 'updated_at': now_iso})
 
     def _save_users_unlocked(self):
+        self._prune_expired_reset_tokens_unlocked()
         self._atomic_write(self.users_file, {
             'users': self.users,
+            'reset_tokens': self.reset_tokens,
             'updated_at': datetime.now().isoformat()
         })
+
+    def _prune_expired_reset_tokens_unlocked(self):
+        now_ts = time.time()
+        expired = [h for h, meta in self.reset_tokens.items() if meta.get('expires_ts', 0) < now_ts]
+        for h in expired:
+            del self.reset_tokens[h]
 
     def _save_sessions_unlocked(self):
         self._atomic_write(self.sessions_file, {
@@ -173,6 +184,7 @@ class AuthManager:
             'username': u['username'],
             'firm_id': fid,
             'name': u.get('name', u['username']),
+            'email': u.get('email', ''),
             'role': role,
             'role_label': role_meta['label'],
             'permissions': perms,
@@ -380,11 +392,14 @@ class AuthManager:
             self._save_users_unlocked()
             return True, 'Password updated successfully.'
 
-    def create_user(self, username: str, name: str, role: str, password: str, firm_id: str = PRIMARY_FIRM_ID):
+    def create_user(self, username: str, name: str, role: str, password: str, firm_id: str = PRIMARY_FIRM_ID, email: str = ''):
         fid = normalize_firm_id(firm_id) or PRIMARY_FIRM_ID
         uname = (username or '').strip().lower()
+        clean_email = (email or '').strip().lower()
         if not uname or not uname.replace('_', '').replace('-', '').replace('.', '').isalnum():
             return None, 'Login ID must be alphanumeric (letters, numbers, _, -, . allowed).'
+        if clean_email and ('@' not in clean_email or '.' not in clean_email.split('@')[-1]):
+            return None, 'Invalid email address format.'
         if role not in ROLES:
             return None, f'Invalid role: {role}'
         if not password or len(password) < 4:
@@ -399,6 +414,7 @@ class AuthManager:
                 'username': uname,
                 'firm_id': fid,
                 'name': (name or uname).strip(),
+                'email': clean_email,
                 'role': role,
                 'is_platform_owner': False,
                 'salt': salt,
@@ -410,7 +426,7 @@ class AuthManager:
             self._save_users_unlocked()
             return self._public_user_dict(self.users[ckey]), None
 
-    def update_user(self, acting_username: str, target_username: str, role=None, name=None, active=None, new_password=None, firm_id: str = PRIMARY_FIRM_ID):
+    def update_user(self, acting_username: str, target_username: str, role=None, name=None, active=None, new_password=None, firm_id: str = PRIMARY_FIRM_ID, email=None):
         fid = normalize_firm_id(firm_id) or PRIMARY_FIRM_ID
         t_uname = (target_username or '').strip().lower()
         a_uname = (acting_username or '').strip().lower()
@@ -444,6 +460,11 @@ class AuthManager:
 
             if name is not None and str(name).strip():
                 user['name'] = str(name).strip()
+            if email is not None:
+                clean_email = str(email).strip().lower()
+                if clean_email and ('@' not in clean_email or '.' not in clean_email.split('@')[-1]):
+                    return None, 'Invalid email address format.'
+                user['email'] = clean_email
             user['role'] = new_role
             user['active'] = new_active
 
@@ -501,3 +522,100 @@ class AuthManager:
             if to_del:
                 self._save_sessions_unlocked()
             return True, f"User '{t_uname}' deleted."
+
+    def create_reset_token(self, username: str, firm_id: str = PRIMARY_FIRM_ID, purpose: str = 'reset', ttl_seconds: int = 1800):
+        """Create a single-use password reset or onboarding token (raw token returned; SHA-256 hash stored)."""
+        fid = normalize_firm_id(firm_id) or PRIMARY_FIRM_ID
+        uname = (username or '').strip().lower()
+        ckey = self._user_key(fid, uname)
+        with self.lock:
+            u = self.users.get(ckey)
+            if not u:
+                return None, None, f"User '{uname}' not found in firm '{fid}'."
+            if not u.get('active', True):
+                return None, None, 'Account is deactivated.'
+            raw_tok = secrets.token_urlsafe(32)
+            tok_hash = hashlib.sha256(raw_tok.encode('utf-8')).hexdigest()
+            self.reset_tokens[tok_hash] = {
+                'firm_id': fid,
+                'username': uname,
+                'purpose': purpose,
+                'created_at': datetime.now().isoformat(),
+                'expires_ts': time.time() + max(300, int(ttl_seconds)),
+            }
+            self._save_users_unlocked()
+            return raw_tok, self._public_user_dict(u), None
+
+    def lookup_user_for_reset(self, username: str = '', email: str = '', firm_id: str = None, tenant_manager=None):
+        """Resolve an active user for self-service password reset matching (firm_id, username) and optional email."""
+        uname = (username or '').strip().lower()
+        em = (email or '').strip().lower()
+        explicit_fid = normalize_firm_id(firm_id) if (firm_id and str(firm_id).strip()) else ''
+        with self.lock:
+            candidates = []
+            for u in self.users.values():
+                if not u.get('active', True):
+                    continue
+                u_fid = u.get('firm_id') or PRIMARY_FIRM_ID
+                if tenant_manager:
+                    fm = tenant_manager.get_firm(u_fid)
+                    if not fm or not fm.get('active', True):
+                        continue
+                if explicit_fid and u_fid != explicit_fid:
+                    continue
+                if uname and u.get('username') != uname:
+                    continue
+                if em and (u.get('email') or '').strip().lower() != em:
+                    continue
+                if not u.get('email'):
+                    continue
+                candidates.append(u)
+            if len(candidates) == 1:
+                return self._public_user_dict(candidates[0])
+            return None
+
+    def validate_reset_token(self, raw_token: str):
+        tok = (raw_token or '').strip()
+        if not tok:
+            return None, 'Missing reset token.'
+        tok_hash = hashlib.sha256(tok.encode('utf-8')).hexdigest()
+        with self.lock:
+            self._prune_expired_reset_tokens_unlocked()
+            meta = self.reset_tokens.get(tok_hash)
+            if not meta:
+                return None, 'This reset/onboarding link has expired or already been used.'
+            ckey = self._user_key(meta['firm_id'], meta['username'])
+            u = self.users.get(ckey)
+            if not u or not u.get('active', True):
+                return None, 'Account is unavailable or deactivated.'
+            return {
+                'firm_id': meta['firm_id'],
+                'username': meta['username'],
+                'name': u.get('name', meta['username']),
+                'email': u.get('email', ''),
+                'purpose': meta.get('purpose', 'reset'),
+            }, None
+
+    def complete_reset_password(self, raw_token: str, new_password: str):
+        if not new_password or len(new_password) < 4:
+            return None, 'New password must be at least 4 characters long.'
+        tok = (raw_token or '').strip()
+        tok_hash = hashlib.sha256(tok.encode('utf-8')).hexdigest()
+        with self.lock:
+            self._prune_expired_reset_tokens_unlocked()
+            meta = self.reset_tokens.get(tok_hash)
+            if not meta:
+                return None, 'This reset/onboarding link has expired or already been used.'
+            fid = meta['firm_id']
+            uname = meta['username']
+            ckey = self._user_key(fid, uname)
+            u = self.users.get(ckey)
+            if not u or not u.get('active', True):
+                return None, 'Account is unavailable or deactivated.'
+            new_salt = secrets.token_hex(16)
+            u['salt'] = new_salt
+            u['password_hash'] = _hash_password(new_password, new_salt)
+            del self.reset_tokens[tok_hash]
+            self.failed_attempts.pop(f"acct:{fid}:{uname}", None)
+            self._save_users_unlocked()
+            return self._public_user_dict(u), None

@@ -32,6 +32,73 @@ def normalize_date(date_str):
         return f'{m2.group(1)}-{int(m2.group(2)):02d}-{int(m2.group(3)):02d}'
     return date_str
 
+
+def extract_ggl_party_identity(full_text: str) -> dict:
+    """Extract GGL Customer Code (e.g., 2201046) and Buyer GSTIN from any GGL Tax Invoice, Credit Note, or Statement."""
+    cno = ''
+    m_bill = re.search(r'BILL TO\s*:\s*\(([A-Z0-9-]+)\)', full_text or '', re.I)
+    m_cno = re.search(r'Customer No:\s*([A-Z0-9-]+)', full_text or '', re.I)
+    if m_bill:
+        cno = m_bill.group(1).strip().upper()
+    elif m_cno:
+        cno = m_cno.group(1).strip().upper()
+    if '-' in cno and cno.split('-', 1)[0]:
+        cno = cno.split('-', 1)[0].strip()
+
+    gstin = ''
+    m_gst = re.search(r'(?:Bill To GSTIN|GSTN No\.?)\s*:\s*([0-9A-Z]{15})', full_text or '', re.I)
+    if m_gst:
+        gstin = m_gst.group(1).strip().upper()
+
+    return {'customer_no': cno, 'gstin': gstin}
+
+
+def _extract_quarter_or_month_from_text(text: str, fallback_year: int = 2026) -> str:
+    """Resolve GGL quarter tag (YYYY-Q1..Q4) or month tag (YYYY-MM) across any financial year."""
+    if not text:
+        return ''
+    u = text.upper()
+    # 1. Explicit Q4 Jan-Mar with 2-digit or 4-digit year (e.g. JAN-MAR27 -> 2026-Q4, JAN-MAR28 -> 2027-Q4)
+    q4_m = re.search(r'JAN\s*(?:-|TO)?\s*MAR\s*[- ]?(20\d{2}|\d{2})?', u)
+    if q4_m:
+        yr_raw = q4_m.group(1)
+        if yr_raw:
+            cal_yr = int(yr_raw) if len(yr_raw) == 4 else (2000 + int(yr_raw))
+            fy_start = cal_yr - 1
+            return 'FY25-26-Q4' if fy_start == 2025 else f"{fy_start}-Q4"
+        return 'FY25-26-Q4' if fallback_year == 2026 else f"{fallback_year}-Q4"
+
+    for pat, qnum in [
+        (r'APR\s*(?:-|TO)?\s*JUN\s*[- ]?(20\d{2}|\d{2})?', 'Q1'),
+        (r'JUL\s*(?:-|TO)?\s*SEP\s*[- ]?(20\d{2}|\d{2})?', 'Q2'),
+        (r'OCT\s*(?:-|TO)?\s*DEC\s*[- ]?(20\d{2}|\d{2})?', 'Q3'),
+    ]:
+        qm = re.search(pat, u)
+        if qm:
+            yr_raw = qm.group(1)
+            fy_start = (int(yr_raw) if len(yr_raw) == 4 else (2000 + int(yr_raw))) if yr_raw else fallback_year
+            return f"{fy_start}-{qnum}"
+
+    qg = re.search(r'\bQ([1-4])\b', u)
+    if qg:
+        return f"{fallback_year}-Q{qg.group(1)}"
+
+    # 2. Month + Year (e.g. APR26, SEP 26, JUL-2027, MARCH 28)
+    mm = re.search(r'\b(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|SEPT|OCT|NOV|DEC)[A-Z]*\s*[-]?\s*(20\d{2}|\d{2})\b', u)
+    if mm:
+        mon_k = MONTH_MAP.get(mm.group(1)[:3].lower())
+        yr_raw = mm.group(2)
+        yr_full = yr_raw if len(yr_raw) == 4 else f"20{yr_raw}"
+        if mon_k:
+            return f"{yr_full}-{mon_k}"
+
+    # Legacy shorthand 'JUN 2' / 'MONTHLY JUL'
+    if 'JUN 2' in u or 'JUN2' in u:
+        return f"{fallback_year}-06"
+    if 'MONTHLY JUL' in u:
+        return f"{fallback_year}-07"
+    return ''
+
 def parse_invoice_pdf(pdf_path):
     """Parse a GGL Tax Invoice PDF."""
     reader = pypdf.PdfReader(pdf_path)
@@ -147,10 +214,14 @@ def parse_invoice_pdf(pdf_path):
             })
         i += 1
 
+    party_id = extract_ggl_party_identity(full_text)
+
     return {
         'invoice_no': inv_no,
         'invoice_date': inv_date,
         'month_key': month_key,
+        'customer_no': party_id['customer_no'],
+        'gstin': party_id['gstin'],
         'truck_no': truck_no,
         'lr_no': lr_no,
         'fe': fe,
@@ -239,43 +310,20 @@ def parse_credit_note_pdf(pdf_path):
     # while the part before '|' is just GGL's boilerplate header (e.g. "Additional Rate Difference for Aug-2026").
     parts = clean_desc.split('|', 1)
     search_texts = [parts[1].upper(), parts[0].upper()] if len(parts) > 1 else [clean_desc.upper()]
+    cn_fy_fallback = 2026
+    if cn_date and len(cn_date) >= 7:
+        try:
+            cy, cm = int(cn_date[:4]), int(cn_date[5:7])
+            cn_fy_fallback = cy if cm >= 4 else cy - 1
+        except Exception:
+            cn_fy_fallback = 2026
 
     earned_period = ''
     for text in search_texts:
-        if 'JAN-MAR27' in text or 'JANTOMAR27' in text or 'Q4' in text:
-            earned_period = '2026-Q4'; break
-        elif 'JAN-MAR' in text or 'JAN-MAR26' in text:
-            earned_period = 'FY25-26-Q4'; break
-        elif 'APR-JUN' in text or 'APRTOJUN' in text or 'Q1' in text:
-            earned_period = '2026-Q1'; break
-        elif 'JULTOSEP' in text or 'JUL-SEP' in text or 'JUL TO SEP' in text or 'Q2' in text:
-            earned_period = '2026-Q2'; break
-        elif 'OCT-DEC' in text or 'OCTTODEC' in text or 'OCT TO DEC' in text or 'Q3' in text:
-            earned_period = '2026-Q3'; break
-        elif any(k in text for k in ['MAR27', 'MAR 27', 'MAR-2027', 'MARCH 27', 'MARCH-2027']):
-            earned_period = '2027-03'; break
-        elif any(k in text for k in ['FEB27', 'FEB 27', 'FEB-2027', 'FEBRUARY 27', 'FEBRUARY-2027']):
-            earned_period = '2027-02'; break
-        elif any(k in text for k in ['JAN27', 'JAN 27', 'JAN-2027', 'JANUARY 27', 'JANUARY-2027']):
-            earned_period = '2027-01'; break
-        elif any(k in text for k in ['DEC26', 'DEC 26', 'DEC-2026', 'DECEMBER 26', 'DECEMBER-2026']):
-            earned_period = '2026-12'; break
-        elif any(k in text for k in ['NOV26', 'NOV 26', 'NOV-2026', 'NOVEMBER 26', 'NOVEMBER-2026']):
-            earned_period = '2026-11'; break
-        elif any(k in text for k in ['OCT26', 'OCT 26', 'OCT-2026', 'OCTOBER 26', 'OCTOBER-2026']):
-            earned_period = '2026-10'; break
-        elif any(k in text for k in ['SEP26', 'SEP 26', 'SEP-2026', 'SEPT 26', 'SEPT-2026']):
-            earned_period = '2026-09'; break
-        elif any(k in text for k in ['AUG26', 'AUG 26', 'AUG-2026', 'AUGUST 26']):
-            earned_period = '2026-08'; break
-        elif any(k in text for k in ['JUL26', 'JUL -2026', 'JULY 26', 'JUL-2026', 'JULY-2026', 'MONTHLY JUL']):
-            earned_period = '2026-07'; break
-        elif any(k in text for k in ['JUN26', 'JUN 26', 'JUNE 26', 'JUN-2026', 'JUNE-2026', 'JUN 2', 'JUN2']):
-            earned_period = '2026-06'; break
-        elif any(k in text for k in ['MAY26', 'MAY 26', 'MAY-2026']):
-            earned_period = '2026-05'; break
-        elif any(k in text for k in ['APR26', 'APR 26', 'APR-2026', 'APRIL 26', 'APRIL-2026']):
-            earned_period = '2026-04'; break
+        ep_hit = _extract_quarter_or_month_from_text(text, fallback_year=cn_fy_fallback)
+        if ep_hit:
+            earned_period = ep_hit
+            break
 
     target_month = ''
     # Check invoice reference e.g. "F&E200001303" or "EDIFF200002138" or "2026200004977"
@@ -293,7 +341,7 @@ def parse_credit_note_pdf(pdf_path):
             '2026200004977': '2026-09', '200004977': '2026-09',
         }
         for k_inv, k_month in known_inv_months.items():
-            if raw_ref in k_inv or k_inv in raw_ref:
+            if (raw_ref in k_inv or k_inv in raw_ref) and (len(raw_ref) == len(k_inv) or cn_fy_fallback == 2026):
                 ref_inv = k_inv if len(k_inv) == 13 else f"2026{k_inv}"
                 target_month = k_month
                 earned_period = k_month
@@ -324,12 +372,16 @@ def parse_credit_note_pdf(pdf_path):
     if not earned_period:
         earned_period = target_month
 
+    party_id = extract_ggl_party_identity(full_text)
+
     return {
         'cn_no': cn_no,
         'cn_date': cn_date,
         'target_month': target_month,
         'earned_period': earned_period,
         'ref_invoice': ref_inv,
+        'customer_no': party_id['customer_no'],
+        'gstin': party_id['gstin'],
         'cn_type': cn_type,
         'desc': clean_desc,
         'basic_amount': basic_amount,
@@ -389,10 +441,15 @@ def parse_ledger_pdf(pdf_path):
                 'remarks': rem.strip()
             })
             
+    party_id = extract_ggl_party_identity(full_text)
+    if not customer_no and party_id['customer_no']:
+        customer_no = party_id['customer_no']
+
     return {
         'opening_balance': opening_bal,
         'closing_balance': closing_bal,
         'customer_no': customer_no,
+        'gstin': party_id['gstin'],
         'customer_name': customer_name,
         'period': period_str,
         'entries': entries,

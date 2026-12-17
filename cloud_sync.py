@@ -1,5 +1,6 @@
 import os
 import io
+import re
 import json
 import time
 import base64
@@ -15,17 +16,20 @@ class CloudDataSync:
     Persistent GitHub-backed data sync for ephemeral cloud hosts (e.g., Render Free Tier).
     Activated automatically when GITHUB_DATA_TOKEN and GITHUB_DATA_REPO env vars are configured.
     - pull_on_startup(data_dir): downloads latest tarball snapshot in a single HTTP request.
-    - push_files(data_dir, rel_paths, commit_message): pushes 1+ files in a single atomic Git commit.
+    - push_files(data_dir, rel_paths, commit_message): pushes 1+ files in a single atomic Git commit,
+      retrying transient errors and queueing any failed paths for automatic retry.
     """
 
-    def __init__(self):
+    def __init__(self, data_dir: str = None):
         self.token = os.environ.get('GITHUB_DATA_TOKEN', '').strip()
         self.repo = os.environ.get('GITHUB_DATA_REPO', '').strip()
         self.branch = os.environ.get('GITHUB_DATA_BRANCH', 'main').strip() or 'main'
+        self.data_dir = data_dir
         self.lock = threading.Lock()
         self.last_sync_at = None
         self.last_sync_status = 'not_configured' if not self.is_enabled() else 'initialized'
         self.last_error = None
+        self.pending_paths = self._load_pending_queue() if data_dir else []
 
     def is_enabled(self) -> bool:
         return bool(self.token and self.repo and '/' in self.repo)
@@ -50,6 +54,34 @@ class CloudDataSync:
             err_body = e.read().decode('utf-8', errors='replace')
             return e.code, {'error': err_body}
 
+    def _pending_file(self, data_dir: str = None) -> str:
+        dd = data_dir or self.data_dir
+        return os.path.join(dd, '.pending_cloud_sync.json') if dd else ''
+
+    def _load_pending_queue(self, data_dir: str = None) -> list:
+        pf = self._pending_file(data_dir)
+        if not pf or not os.path.exists(pf):
+            return []
+        try:
+            with open(pf, 'r') as f:
+                data = json.load(f)
+                return list(data.get('paths', []))
+        except Exception:
+            return []
+
+    def _save_pending_queue(self, paths: list, data_dir: str = None):
+        pf = self._pending_file(data_dir)
+        if not pf:
+            return
+        try:
+            os.makedirs(os.path.dirname(pf), exist_ok=True)
+            tmp = f"{pf}.tmp.{os.getpid()}.{time.time_ns()}"
+            with open(tmp, 'w') as f:
+                json.dump({'paths': paths, 'updated_at': datetime.now(timezone.utc).isoformat()}, f, indent=2)
+            os.replace(tmp, pf)
+        except Exception:
+            pass
+
     def get_status(self) -> dict:
         return {
             'enabled': self.is_enabled(),
@@ -58,6 +90,7 @@ class CloudDataSync:
             'last_sync_at': self.last_sync_at,
             'last_sync_status': self.last_sync_status,
             'last_error': self.last_error,
+            'pending_count': len(self.pending_paths),
         }
 
     def pull_on_startup(self, data_dir: str) -> tuple:
@@ -102,13 +135,15 @@ class CloudDataSync:
                         if len(parts) < 2 or not parts[1]:
                             continue
                         rel_path = parts[1].lstrip('/')
-                        # Restore primary firm files, tenant registry, and isolated tenant data directories
-                        is_root_data = rel_path in ('recon_state.json', 'audit_log.json', 'users.json', 'sessions.json', 'firms.json') or rel_path.startswith('pdf_store/')
+                        # Restore primary firm files (including multi-FY states), tenant registry, and isolated tenant data directories
+                        is_root_recon = bool(re.match(r'^recon_state(?:_\d{4}-\d{2})?\.json$', rel_path))
+                        is_root_data = is_root_recon or rel_path in ('audit_log.json', 'users.json', 'sessions.json', 'firms.json') or rel_path.startswith('pdf_store/')
+                        is_tenant_recon = bool(re.match(r'^tenants/[a-z0-9_]+/recon_state(?:_\d{4}-\d{2})?\.json$', rel_path))
                         is_tenant_data = (
                             rel_path.startswith('tenants/')
                             and '/uploads/' not in rel_path
                             and (
-                                rel_path.endswith('/recon_state.json')
+                                is_tenant_recon
                                 or rel_path.endswith('/audit_log.json')
                                 or '/pdf_store/' in rel_path
                             )
@@ -142,27 +177,36 @@ class CloudDataSync:
                 return False, err_msg
 
     def push_files(self, data_dir: str, rel_paths: list, commit_message: str) -> tuple:
-        """Atomically commit one or more files from data_dir to the private GitHub backup repo."""
+        """Atomically commit one or more files from data_dir to the private GitHub backup repo, retrying and flushing pending items."""
         if not self.is_enabled():
             return False, 'Cloud sync disabled (saved locally)'
 
-        files_to_push = []
-        real_data_dir = os.path.realpath(data_dir)
-        for rp in rel_paths:
-            clean_rp = rp.replace('\\', '/').lstrip('/')
-            full_path = os.path.realpath(os.path.join(real_data_dir, clean_rp))
-            if os.path.commonpath([real_data_dir, full_path]) != real_data_dir:
-                continue
-            if os.path.isfile(full_path):
-                with open(full_path, 'rb') as f:
-                    files_to_push.append((clean_rp, f.read()))
-
-        if not files_to_push:
-            return False, 'No files to sync'
-
+        self.data_dir = self.data_dir or data_dir
         with self.lock:
+            queued = self._load_pending_queue(data_dir)
+            merged_paths = []
+            for p in list(queued) + list(rel_paths or []):
+                cp = p.replace('\\', '/').lstrip('/')
+                if cp and cp not in merged_paths:
+                    merged_paths.append(cp)
+
+            files_to_push = []
+            real_data_dir = os.path.realpath(data_dir)
+            for clean_rp in merged_paths:
+                full_path = os.path.realpath(os.path.join(real_data_dir, clean_rp))
+                if os.path.commonpath([real_data_dir, full_path]) != real_data_dir:
+                    continue
+                if os.path.isfile(full_path):
+                    with open(full_path, 'rb') as f:
+                        files_to_push.append((clean_rp, f.read()))
+
+            if not files_to_push:
+                return False, 'No files to sync'
+
             last_err = 'Unknown error'
-            for attempt in range(2):
+            for attempt in range(3):
+                if attempt > 0:
+                    time.sleep(0.4 * attempt)
                 st, ref_data = self._api('GET', f"/git/ref/heads/{self.branch}")
                 if st != 200 or 'object' not in ref_data:
                     last_err = f"Failed to read branch ref ({st})"
@@ -219,12 +263,25 @@ class CloudDataSync:
                     'force': False,
                 })
                 if st_u == 200:
+                    self.pending_paths = []
+                    self._save_pending_queue([], data_dir)
                     self.last_sync_at = datetime.now(timezone.utc).isoformat()
                     self.last_sync_status = 'synced'
                     self.last_error = None
                     return True, f"Backed up to cloud ({nc_data['sha'][:7]})"
                 last_err = f"Ref update returned HTTP {st_u}"
 
+            self.pending_paths = [p for p, _ in files_to_push]
+            self._save_pending_queue(self.pending_paths, data_dir)
             self.last_sync_status = 'push_error'
             self.last_error = last_err
             return False, last_err
+
+    def flush_pending(self, data_dir: str = None) -> tuple:
+        dd = data_dir or self.data_dir
+        if not dd or not self.is_enabled():
+            return False, 'Cloud sync disabled'
+        queued = self._load_pending_queue(dd)
+        if not queued:
+            return True, 'No pending items'
+        return self.push_files(dd, queued, f"[AUTO_RETRY] Flushed {len(queued)} pending cloud backup file(s)")

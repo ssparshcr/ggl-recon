@@ -583,7 +583,7 @@ def add_historical_main_sheet(wb, engine, firm_meta=None):
     tot_row = current_row + 1
     ws.row_dimensions[tot_row].height = 24
     
-    ws[f"A{tot_row}"].value = "GRAND TOTAL (FY 2026-27)"
+    ws[f"A{tot_row}"].value = f"GRAND TOTAL ({getattr(engine, 'fy', '2026-27')})"
     ws[f"A{tot_row}"].font = Font(name='Segoe UI', size=10, bold=True, color='FFFFFF')
     ws[f"A{tot_row}"].fill = HEADER_FILL
     
@@ -633,7 +633,7 @@ def add_historical_main_sheet(wb, engine, firm_meta=None):
     r_pend_head = tot_row + 3
     ws.merge_cells(f"C{r_pend_head}:M{r_pend_head}")
     p_title = ws[f"C{r_pend_head}"]
-    p_title.value = "📋 PENDING SUMMARY (FY 2026–27) — REPLICATING ORIGINAL EXCEL FORMAT"
+    p_title.value = f"📋 PENDING SUMMARY ({getattr(engine, 'fy', '2026-27')}) — AUTO-GENERATED RECONCILIATION"
     p_title.font = Font(name='Segoe UI', size=11, bold=True, color='FFFFFF')
     p_title.fill = HEADER_FILL
     p_title.alignment = Alignment(horizontal='center', vertical='center')
@@ -721,7 +721,7 @@ def add_historical_main_sheet(wb, engine, firm_meta=None):
 
     p_tot_row = p_row_start + len(bill_summary_info)
     ws.row_dimensions[p_tot_row].height = 22
-    ws[f"C{p_tot_row}"].value = "TOTAL DUE (FY 2026-27):"
+    ws[f"C{p_tot_row}"].value = f"TOTAL DUE ({getattr(engine, 'fy', '2026-27')}):"
     ws[f"C{p_tot_row}"].font = FONT_BOLD
     ws.merge_cells(f"C{p_tot_row}:I{p_tot_row}")
     
@@ -857,8 +857,11 @@ def generate_reconciliation_workbook(engine, output_path='/Users/sparshmehta/.ge
     firm_id = (fmeta.get('firm_id') or getattr(engine, 'firm_id', 'mehta_impex') or 'mehta_impex').strip().lower()
     firm_name = (fmeta.get('firm_name') or 'Mehta Impex').strip()
     cust_no = (fmeta.get('customer_no') or (engine.ledger.get('customer_no') if engine.ledger else '') or '').strip()
-    fy_label = (fmeta.get('fy_label') or 'FY 2026–27').strip()
-    is_primary = (firm_id == 'mehta_impex')
+    eng_fy = getattr(engine, 'fy', '2026-27') or '2026-27'
+    fy_parts = eng_fy.split('-')
+    fy_label = f"FY {fy_parts[0]}–{fy_parts[1]}" if len(fy_parts) == 2 else (fmeta.get('fy_label') or 'FY 2026–27')
+    fy_short = f"FY {fy_parts[0][2:]}-{fy_parts[1]}" if len(fy_parts) == 2 else 'FY 26-27'
+    is_primary = (firm_id == 'mehta_impex' and eng_fy == '2026-27')
 
     wb = openpyxl.Workbook()
     
@@ -1047,7 +1050,7 @@ def generate_reconciliation_workbook(engine, output_path='/Users/sparshmehta/.ge
     # Total Row
     ws_dash.row_dimensions[end_row].height = 25
     
-    t1 = ws_dash.cell(row=end_row, column=1, value="TOTAL (FY 26-27)")
+    t1 = ws_dash.cell(row=end_row, column=1, value=f"TOTAL ({fy_short})")
     t1.font = FONT_BOLD
     t1.alignment = Alignment(horizontal='center', vertical='center')
     
@@ -1401,7 +1404,7 @@ def generate_reconciliation_workbook(engine, output_path='/Users/sparshmehta/.ge
     # -------------------------------------------------------------
     # SHEET 5: GGL OFFICIAL STATEMENT OF ACCOUNT (FY 2026-27)
     # -------------------------------------------------------------
-    ws_led = wb.create_sheet(title='GGL Ledger FY 26-27')
+    ws_led = wb.create_sheet(title=f'GGL Ledger {fy_short}'[:31])
     ws_led.views.sheetView[0].showGridLines = True
     
     ws_led['A1'] = f"GUJARAT GUARDIAN LIMITED — STATEMENT OF ACCOUNT ({fy_label})"

@@ -1,17 +1,20 @@
 import os
+import io
 import sys
 import html as html_lib
 import json
 import shutil
 import hashlib
+import zipfile
 import threading
+import time
 from email.parser import BytesParser
 from email.policy import default as email_policy
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from http.cookies import SimpleCookie
 from socketserver import ThreadingMixIn
 from datetime import datetime
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, quote
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOCAL_PKGS = os.path.join(os.path.dirname(BASE_DIR), 'python_packages')
@@ -27,7 +30,18 @@ from pdf_report_generator import generate_monthly_claim_pdf
 from auth import AuthManager, ROLES
 from audit_log import AuditLogger
 from cloud_sync import CloudDataSync
-from tenants import TenantManager, PRIMARY_FIRM_ID, normalize_firm_id
+from mailer import Mailer
+from tenants import (
+    TenantManager,
+    PRIMARY_FIRM_ID,
+    DEFAULT_FY,
+    normalize_firm_id,
+    normalize_fy_id,
+    fy_display_label,
+    fy_short_label,
+    infer_fy_from_date,
+    normalize_customer_no,
+)
 
 PORT = int(os.environ.get('PORT', 8085))
 DATA_DIR = os.environ.get('DATA_DIR', os.path.join(BASE_DIR, 'data'))
@@ -40,41 +54,84 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(PDF_STORE_DIR, exist_ok=True)
 os.makedirs(os.path.dirname(EXCEL_PATH), exist_ok=True)
 
-cloud_sync = CloudDataSync()
+cloud_sync = CloudDataSync(data_dir=DATA_DIR)
 if cloud_sync.is_enabled():
     ok_pull, pull_msg = cloud_sync.pull_on_startup(DATA_DIR)
     print(f"[CloudSync startup] ok={ok_pull}: {pull_msg}")
 
+mailer = Mailer()
 tenant_manager = TenantManager(DATA_DIR)
 auth_manager = AuthManager(DATA_DIR)
 
+
+def _cloud_retry_worker():
+    while True:
+        time.sleep(60)
+        try:
+            if cloud_sync.is_enabled() and cloud_sync.pending_paths:
+                ok_f, msg_f = cloud_sync.flush_pending(DATA_DIR)
+                if ok_f:
+                    print(f"[CloudSync auto-retry] {msg_f}")
+        except Exception as _ce:
+            print(f"[CloudSync retry err] {_ce}")
+
+
+if cloud_sync.is_enabled():
+    threading.Thread(target=_cloud_retry_worker, daemon=True, name='cloud-sync-retry').start()
+
 _tenant_ctx_lock = threading.RLock()
 _tenant_contexts = {}
+_firm_locks = {}
+_firm_audits = {}
 
 
-def get_tenant_context(firm_id: str = PRIMARY_FIRM_ID):
+def get_tenant_context(firm_id: str = PRIMARY_FIRM_ID, fy_id: str = DEFAULT_FY):
     fid = normalize_firm_id(firm_id) or PRIMARY_FIRM_ID
+    nf = normalize_fy_id(fy_id) or DEFAULT_FY
     meta = tenant_manager.get_firm(fid)
     if not meta:
         return None
+    if nf not in (meta.get('active_fys') or [DEFAULT_FY]):
+        nf = DEFAULT_FY
+
+    ctx_key = (fid, nf)
     with _tenant_ctx_lock:
-        ctx = _tenant_contexts.get(fid)
+        if fid not in _firm_locks:
+            _firm_locks[fid] = threading.RLock()
+        if fid not in _firm_audits:
+            _firm_audits[fid] = AuditLogger(tenant_manager.get_tenant_data_dir(fid))
+
+        ctx = _tenant_contexts.get(ctx_key)
         if ctx is None:
-            tdir = tenant_manager.ensure_tenant_storage(fid)
+            tdir = tenant_manager.ensure_tenant_storage(fid, nf)
             t_upload = os.path.join(tdir, 'uploads')
             t_pdf = os.path.join(tdir, 'pdf_store')
-            t_excel = EXCEL_PATH if fid == PRIMARY_FIRM_ID else os.path.join(tdir, 'GGL_Master_Reconciliation.xlsx')
-            t_claim = os.path.join(tdir, 'GGL_Rate_Difference_Claim_Report_FY26-27.pdf')
-            t_engine = ReconEngine(data_file=os.path.join(tdir, 'recon_state.json'), firm_id=fid)
-            t_audit = AuditLogger(tdir)
-            t_lock = threading.RLock()
+            state_rel = tenant_manager.get_state_rel_name(nf)
+            ledger_pdf_name = tenant_manager.get_ledger_pdf_name(nf)
+            if fid == PRIMARY_FIRM_ID and nf == DEFAULT_FY:
+                t_excel = EXCEL_PATH
+                t_claim = os.path.join(tdir, 'GGL_Rate_Difference_Claim_Report_FY26-27.pdf')
+            else:
+                t_excel = os.path.join(tdir, f"GGL_Master_Reconciliation_{nf}.xlsx")
+                t_claim = os.path.join(tdir, f"GGL_Rate_Difference_Claim_Report_{nf}.pdf")
+
+            t_engine = ReconEngine(data_file=os.path.join(tdir, state_rel), firm_id=fid, fy=nf)
+            t_audit = _firm_audits[fid]
+            t_lock = _firm_locks[fid]
             try:
                 if any(inv.get('rates_assumed') for inv in t_engine.invoices.values()):
-                    generate_reconciliation_workbook(t_engine, t_excel, firm_meta=meta)
+                    meta_for_fy = dict(meta)
+                    meta_for_fy['fy_label'] = fy_display_label(nf)
+                    generate_reconciliation_workbook(t_engine, t_excel, firm_meta=meta_for_fy)
             except Exception as _ex:
-                print(f"[Tenant {fid} Excel refresh] {_ex}")
+                print(f"[Tenant {fid}/{nf} Excel refresh] {_ex}")
             ctx = {
                 'firm_id': fid,
+                'fy': nf,
+                'fy_label': fy_display_label(nf),
+                'fy_short': fy_short_label(nf),
+                'state_rel': state_rel,
+                'ledger_pdf_name': ledger_pdf_name,
                 'meta': meta,
                 'data_dir': tdir,
                 'upload_dir': t_upload,
@@ -86,13 +143,13 @@ def get_tenant_context(firm_id: str = PRIMARY_FIRM_ID):
                 'mutation_lock': t_lock,
                 'sync_prefix': tenant_manager.get_tenant_sync_prefix(fid),
             }
-            _tenant_contexts[fid] = ctx
+            _tenant_contexts[ctx_key] = ctx
         else:
             ctx['meta'] = meta
         return ctx
 
 
-PRIMARY_CTX = get_tenant_context(PRIMARY_FIRM_ID)
+PRIMARY_CTX = get_tenant_context(PRIMARY_FIRM_ID, DEFAULT_FY)
 engine = PRIMARY_CTX['engine']
 audit_logger = PRIMARY_CTX['audit_logger']
 _mutation_lock = PRIMARY_CTX['mutation_lock']
@@ -610,10 +667,23 @@ LOGIN_HTML = """<!DOCTYPE html>
           <label class="remember-label">
             <input type="checkbox" id="remember"> Keep me signed in (7 days)
           </label>
+          <a href="#" onclick="toggleForgotBox(event)" style="color:var(--accent); font-size:12px; font-weight:700; text-decoration:none;">Forgot Password?</a>
         </div>
 
         <button type="submit" id="submit-btn" class="submit-btn">🔐 Sign In to Dashboard</button>
       </form>
+
+      <div id="forgot-panel" style="display:none; margin-top:14px; padding:14px; border-radius:12px; border:1px solid var(--border); background:var(--surface);">
+        <div style="font-size:12.5px; font-weight:800; margin-bottom:6px;">🔑 Reset Password via Registered Email</div>
+        <div style="font-size:11.5px; color:var(--text-muted); margin-bottom:10px;">Enter your Login ID &amp; registered email to receive a one-time reset link (or ask your firm Admin to generate one).</div>
+        <div id="forgot-msg" style="display:none; font-size:12px; padding:8px 10px; border-radius:8px; margin-bottom:8px;"></div>
+        <input type="text" id="forgot-username" placeholder="Login ID (e.g. accounts1)" style="width:100%; margin-bottom:8px; padding:9px 11px; border-radius:8px; border:1px solid var(--border); background:var(--input-bg, rgba(15,23,42,0.7)); color:var(--text); font-size:12.5px;">
+        <input type="email" id="forgot-email" placeholder="Registered Email Address" style="width:100%; margin-bottom:10px; padding:9px 11px; border-radius:8px; border:1px solid var(--border); background:var(--input-bg, rgba(15,23,42,0.7)); color:var(--text); font-size:12.5px;">
+        <div style="display:flex; gap:8px;">
+          <button type="button" onclick="submitForgotPassword()" class="submit-btn" style="padding:9px 12px; font-size:12.5px; flex:1;">📧 Send Reset Link</button>
+          <button type="button" onclick="toggleForgotBox(event)" style="padding:9px 12px; border-radius:10px; border:1px solid var(--border); background:transparent; color:var(--text-muted); font-weight:700; cursor:pointer; font-size:12px;">Close</button>
+        </div>
+      </div>
 
       <div class="role-strip">
         <strong>Access Tiers:</strong> <strong>Admin</strong> (Full Control &amp; Users) · <strong>Editor</strong> (Edit Rates &amp; Upload PDFs) · <strong>Viewer</strong> (Read-Only Reports)
@@ -651,6 +721,46 @@ LOGIN_HTML = """<!DOCTYPE html>
       const hint = document.getElementById('caps-hint');
       if (!hint || !e || typeof e.getModifierState !== 'function') return;
       hint.style.display = e.getModifierState('CapsLock') ? 'inline' : 'none';
+    }
+
+    function toggleForgotBox(e) {
+      if (e) e.preventDefault();
+      const box = document.getElementById('forgot-panel');
+      if (!box) return;
+      box.style.display = box.style.display === 'none' ? 'block' : 'none';
+    }
+
+    async function submitForgotPassword() {
+      const uname = (document.getElementById('forgot-username').value || '').trim();
+      const email = (document.getElementById('forgot-email').value || '').trim();
+      const firmEl = document.getElementById('firm_id');
+      const firm_id = firmEl ? firmEl.value.trim() : '';
+      const msgBox = document.getElementById('forgot-msg');
+      msgBox.style.display = 'none';
+      if (!uname || !email) {
+        msgBox.textContent = '⚠️ Please enter both Login ID and Registered Email.';
+        msgBox.style.background = 'rgba(239,68,68,0.15)';
+        msgBox.style.color = '#FCA5A5';
+        msgBox.style.display = 'block';
+        return;
+      }
+      try {
+        const res = await fetch('/api/forgot-password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: uname, email, firm_id })
+        });
+        const data = await res.json();
+        msgBox.textContent = (data.success ? '✅ ' : '⚠️ ') + (data.message || data.error || 'Request submitted.');
+        msgBox.style.background = data.success ? 'rgba(16,185,129,0.15)' : 'rgba(239,68,68,0.15)';
+        msgBox.style.color = data.success ? '#6EE7B7' : '#FCA5A5';
+        msgBox.style.display = 'block';
+      } catch (err) {
+        msgBox.textContent = '⚠️ Network error while requesting reset.';
+        msgBox.style.background = 'rgba(239,68,68,0.15)';
+        msgBox.style.color = '#FCA5A5';
+        msgBox.style.display = 'block';
+      }
     }
 
     async function handleLogin(e) {
@@ -1702,7 +1812,14 @@ HTML_CONTENT = """<!DOCTYPE html>
         <p>
           <span id="firm-brand-name">Mehta Impex</span> 
           <span class="brand-pill" id="firm-accent-pill">GGL ModiGuard®</span> 
-          <span class="brand-pill" id="firm-fy-pill">FY 2026–27</span>
+          <span class="brand-pill" id="firm-cust-pill" style="display:none; background:rgba(16,185,129,0.12); color:var(--success); border-color:rgba(52,211,153,0.35);">🔒 GGL #</span>
+          <span class="brand-pill" id="firm-fy-wrap" style="padding:2px 6px; display:inline-flex; align-items:center; gap:4px;">
+            <select id="fy-selector" onchange="switchFy(this.value)" style="background:transparent; border:none; color:inherit; font-weight:800; font-size:11.5px; cursor:pointer; outline:none;" title="Switch Financial Year">
+              <option value="2026-27">FY 2026–27</option>
+            </select>
+            <button type="button" id="btn-add-fy" onclick="promptAddFy()" style="display:none; background:rgba(56,189,248,0.18); border:1px solid rgba(56,189,248,0.35); color:var(--primary); border-radius:6px; padding:1px 6px; font-size:10.5px; font-weight:800; cursor:pointer;" title="Open another Financial Year (e.g. 2027-28 or 2025-26)">+ FY</button>
+          </span>
+          <span class="brand-pill" id="backup-status-pill" style="background:rgba(16,185,129,0.12); color:var(--success); border-color:rgba(52,211,153,0.35);" title="Every upload & edit triggers an atomic local snapshot and automatic cloud vault backup">☁️ Auto-Backed Up</span>
           <span id="firm-subtitle-sep" style="color:var(--text-dim);">• Official Supplier Account Audit &amp; Reconciliation</span>
         </p>
       </div>
@@ -1727,10 +1844,10 @@ HTML_CONTENT = """<!DOCTYPE html>
         <button class="theme-toggle" onclick="toggleTheme()" title="Toggle Dark / Light Theme">
           <span id="theme-icon">☀️</span> <span id="theme-label">Light Mode</span>
         </button>
-        <a href="/api/download-claim-pdf" class="btn btn-primary" target="_blank" title="Download 1-Page Official Settlement Claim PDF to send to GGL">
+        <a id="hdr-btn-claim-pdf" href="/api/download-claim-pdf" class="btn btn-primary" target="_blank" title="Download 1-Page Official Settlement Claim PDF to send to GGL">
           <span>📄</span> Download 1-Page Claim PDF
         </a>
-        <a href="/api/download-excel" class="btn btn-download" download title="Download Complete 7-Sheet Master Reconciliation Workbook">
+        <a id="hdr-btn-excel" href="/api/download-excel" class="btn btn-download" download title="Download Complete Master Reconciliation Workbook">
           <span>📥</span> Download Master Excel (.xlsx)
         </a>
         <button class="btn" style="background:rgba(239,68,68,0.14); color:var(--danger); border:1px solid rgba(248,113,113,0.35);" onclick="logoutUser()" title="Sign Out">
@@ -1842,8 +1959,8 @@ HTML_CONTENT = """<!DOCTYPE html>
         <span><strong>Read-Only Viewer Mode:</strong> You can inspect all audit reports, open original PDFs, and download the Claim PDF or Master Excel workbook. Editing rates or uploading documents is disabled.</span>
       </div>
       <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-        <a href="/api/download-claim-pdf" class="btn btn-primary" style="padding:7px 12px; font-size:12px;" target="_blank">📄 Download Claim PDF</a>
-        <a href="/api/download-excel" class="btn btn-download" style="padding:7px 12px; font-size:12px;" download>📥 Download Master Excel</a>
+        <a id="ro-btn-claim-pdf" href="/api/download-claim-pdf" class="btn btn-primary" style="padding:7px 12px; font-size:12px;" target="_blank">📄 Download Claim PDF</a>
+        <a id="ro-btn-excel" href="/api/download-excel" class="btn btn-download" style="padding:7px 12px; font-size:12px;" download>📥 Download Master Excel</a>
         <span class="badge badge-info">Read-Only RBAC</span>
       </div>
     </div>
@@ -1886,7 +2003,7 @@ HTML_CONTENT = """<!DOCTYPE html>
       <div class="section-header">
         <div class="section-title">📅 Month-wise Rate Difference Settlement Summary (FY 2026–27)</div>
         <div class="section-actions">
-          <a href="/api/download-claim-pdf" target="_blank" class="pdf-pill" style="font-size:12px; padding:6px 12px; text-decoration:none; color:var(--primary); background:rgba(56,189,248,0.1); border-color:var(--primary);" title="Download 1-Page Official Settlement Claim PDF to send to GGL">
+          <a id="tab-btn-claim-pdf" href="/api/download-claim-pdf" target="_blank" class="pdf-pill" style="font-size:12px; padding:6px 12px; text-decoration:none; color:var(--primary); background:rgba(56,189,248,0.1); border-color:var(--primary);" title="Download 1-Page Official Settlement Claim PDF to send to GGL">
             📄 Download 1-Page Claim PDF (For GGL) ↗
           </a>
         </div>
@@ -2186,6 +2303,10 @@ HTML_CONTENT = """<!DOCTYPE html>
               <input type="text" id="newDisplayName" class="rate-input" style="width:100%; text-align:left; padding:9px 11px;" placeholder="e.g. Ramesh Patel">
             </div>
             <div>
+              <label style="display:block; font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:5px;">EMAIL (FOR RESET / INVITE)</label>
+              <input type="email" id="newUserEmail" class="rate-input" style="width:100%; text-align:left; padding:9px 11px;" placeholder="e.g. accounts@firm.com">
+            </div>
+            <div>
               <label style="display:block; font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:5px;">ROLE</label>
               <select id="newUserRole" class="rate-input" style="width:100%; text-align:left; padding:9px 11px;">
                 <option value="viewer">Viewer (Read-Only + Downloads)</option>
@@ -2194,7 +2315,7 @@ HTML_CONTENT = """<!DOCTYPE html>
               </select>
             </div>
             <div>
-              <label style="display:block; font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:5px;">PASSWORD</label>
+              <label style="display:block; font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:5px;">PASSWORD (OR INVITE)</label>
               <input type="password" id="newUserPwd" class="rate-input" style="width:100%; text-align:left; padding:9px 11px;" placeholder="Min 4 chars">
             </div>
             <div>
@@ -2205,11 +2326,11 @@ HTML_CONTENT = """<!DOCTYPE html>
 
         <!-- Existing Users Table -->
         <div class="table-container" style="border:1px solid var(--border); border-radius:12px;">
-          <table style="min-width:720px;">
+          <table style="min-width:780px;">
             <thead>
               <tr>
                 <th>Login ID</th>
-                <th>Name</th>
+                <th>Name &amp; Email</th>
                 <th>Role</th>
                 <th class="center">Status</th>
                 <th>Last Login</th>
@@ -2269,7 +2390,8 @@ HTML_CONTENT = """<!DOCTYPE html>
         </div>
         <div class="section-actions">
           <span id="audit-cloud-pill" class="badge badge-info">☁️ Checking Sync...</span>
-          <a href="/api/backup-json" download class="btn btn-primary-sm" style="text-decoration:none;" title="Download full state & audit JSON backup">💾 Backup JSON</a>
+          <a id="btn-backup-zip" href="/api/backup-zip" download class="btn btn-download" style="text-decoration:none; padding:6px 12px; font-size:12px;" title="Download complete ZIP backup (all FY states, PDFs, Excel, and Audit Log)">📦 Full Backup (.ZIP)</a>
+          <a id="btn-backup-json" href="/api/backup-json?fy=all" download class="btn btn-primary-sm" style="text-decoration:none;" title="Download full state & audit JSON backup">💾 Backup JSON</a>
           <button class="btn btn-primary-sm" onclick="exportAuditCsv()">📥 Export CSV</button>
           <button class="btn btn-primary-sm" onclick="loadAuditLogTable()">🔄 Refresh Log</button>
         </div>
@@ -2336,16 +2458,24 @@ HTML_CONTENT = """<!DOCTYPE html>
               <input type="text" id="newFirmTagline" class="rate-input" style="width:100%; text-align:left; padding:9px 11px;" placeholder="e.g. Glass Distributor | Ahmedabad">
             </div>
             <div>
-              <label style="display:block; font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:5px;">GGL CUSTOMER NO. (OPTIONAL)</label>
-              <input type="text" id="newFirmCustNo" class="rate-input" style="width:100%; text-align:left; padding:9px 11px;" placeholder="Auto-filled on 1st statement">
+              <label style="display:block; font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:5px;">GGL CUSTOMER NO. (PDF LOCK)</label>
+              <input type="text" id="newFirmCustNo" class="rate-input" style="width:100%; text-align:left; padding:9px 11px;" placeholder="Auto-locked on 1st PDF">
+            </div>
+            <div>
+              <label style="display:block; font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:5px;">GSTIN (OPTIONAL LOCK)</label>
+              <input type="text" id="newFirmGstin" class="rate-input" style="width:100%; text-align:left; padding:9px 11px;" placeholder="e.g. 24XXXXX1234X1Z5">
             </div>
             <div>
               <label style="display:block; font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:5px;">FIRM ADMIN LOGIN ID</label>
               <input type="text" id="newFirmAdminUser" class="rate-input" style="width:100%; text-align:left; padding:9px 11px;" placeholder="e.g. admin or xyz_admin">
             </div>
             <div>
-              <label style="display:block; font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:5px;">FIRM ADMIN PASSWORD</label>
-              <input type="password" id="newFirmAdminPwd" class="rate-input" style="width:100%; text-align:left; padding:9px 11px;" placeholder="Min 4 chars">
+              <label style="display:block; font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:5px;">ADMIN EMAIL (ONBOARDING)</label>
+              <input type="email" id="newFirmAdminEmail" class="rate-input" style="width:100%; text-align:left; padding:9px 11px;" placeholder="owner@company.com">
+            </div>
+            <div>
+              <label style="display:block; font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:5px;">ADMIN PASSWORD (OPT IF EMAIL)</label>
+              <input type="password" id="newFirmAdminPwd" class="rate-input" style="width:100%; text-align:left; padding:9px 11px;" placeholder="Min 4 chars or auto">
             </div>
             <div>
               <button class="btn btn-download" style="width:100%; justify-content:center;" onclick="createSaaSFirm()">🚀 Create Firm &amp; Login</button>
@@ -2588,14 +2718,49 @@ HTML_CONTENT = """<!DOCTYPE html>
       window._gglToastTimer = setTimeout(() => { el.style.display = 'none'; }, ok ? 5500 : 8000);
     }
 
+    let currentFy = '2026-27';
+    function getActiveFy() {
+      return (appState && appState.fy) ? appState.fy : (currentFy || '2026-27');
+    }
+
+    async function switchFy(newFy) {
+      if (!newFy) return;
+      currentFy = newFy;
+      try { localStorage.setItem('ggl_active_fy_' + getFirmMeta().firm_id, newFy); } catch(e) {}
+      await loadState(0, true, newFy);
+      showToast(true, `📅 Switched dashboard to ${appState && appState.fy_label ? appState.fy_label : newFy}`);
+    }
+
+    async function promptAddFy() {
+      const fyInput = prompt('Enter Financial Year to open (e.g. 2027-28 or 2025-26):', '2027-28');
+      if (!fyInput) return;
+      try {
+        const res = await fetch('/api/firms/add-fy', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fy: fyInput.trim() })
+        });
+        if (res.status === 401) { window.location.href = '/login'; return; }
+        const data = await res.json();
+        if (data.success) {
+          await switchFy(data.fy);
+        } else {
+          showToast(false, '❌ ' + (data.error || 'Could not add Financial Year'));
+        }
+      } catch (e) {
+        showToast(false, 'Network error: ' + e);
+      }
+    }
+
     let isFetchingState = false;
-    async function loadState(retryCount = 0, force = false) {
+    async function loadState(retryCount = 0, force = false, fyOverride = null) {
       if (isFetchingState && !force) return;
       isFetchingState = true;
+      const targetFy = fyOverride || getActiveFy();
       try {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 12000);
-        const res = await fetch('/api/state', { signal: controller.signal, cache: 'no-store' });
+        const res = await fetch(`/api/state?fy=${encodeURIComponent(targetFy)}`, { signal: controller.signal, cache: 'no-store' });
         clearTimeout(timeoutId);
         if (res.status === 401) {
           window.location.href = '/login';
@@ -2659,11 +2824,59 @@ HTML_CONTENT = """<!DOCTYPE html>
       document.title = `GGL-Recon | ${firmName} — Rate Difference & Ledger Audit`;
       const fBrandEl = document.getElementById('firm-brand-name');
       const fAccentEl = document.getElementById('firm-accent-pill');
-      const fFyEl = document.getElementById('firm-fy-pill');
+      const fCustEl = document.getElementById('firm-cust-pill');
+      const fFySel = document.getElementById('fy-selector');
+      const btnAddFy = document.getElementById('btn-add-fy');
+      const backupPill = document.getElementById('backup-status-pill');
       const fLedgerSub = document.getElementById('kpi-ledger-firm-sub');
+      const activeFy = appState.fy || '2026-27';
+      currentFy = activeFy;
+      const fyDisplay = appState.fy_label || firm.fy_label || 'FY 2026–27';
+      const activeFys = (firm.active_fys && firm.active_fys.length) ? firm.active_fys : [activeFy];
+
       if (fBrandEl) fBrandEl.textContent = firmName;
       if (fAccentEl) fAccentEl.textContent = firm.accent_label || 'GGL ModiGuard®';
-      if (fFyEl) fFyEl.textContent = firm.fy_label || 'FY 2026–27';
+      if (fCustEl) {
+        if (firm.customer_no) {
+          fCustEl.style.display = 'inline-flex';
+          fCustEl.textContent = `🔒 GGL #${firm.customer_no}`;
+          fCustEl.title = `PDF Lock Active: Only GGL PDFs for Customer No. ${firm.customer_no}${firm.gstin ? ' (GSTIN ' + firm.gstin + ')' : ''} are accepted.`;
+        } else {
+          fCustEl.style.display = 'none';
+        }
+      }
+      if (fFySel) {
+        fFySel.innerHTML = activeFys.map(fy => {
+          const pts = fy.split('-');
+          const lbl = pts.length === 2 ? `FY ${pts[0]}–${pts[1]}` : fy;
+          return `<option value="${escHtml(fy)}" ${fy === activeFy ? 'selected' : ''}>${escHtml(lbl)}</option>`;
+        }).join('');
+      }
+      if (btnAddFy) btnAddFy.style.display = canEdit ? 'inline-block' : 'none';
+      if (backupPill) {
+        const cs = appState.cloud_sync || {};
+        if (cs.enabled) {
+          const pend = cs.pending_count || 0;
+          backupPill.textContent = pend > 0 ? `☁️ Cloud Retry (${pend})` : '☁️ Vault Synced';
+          backupPill.title = cs.last_sync_at ? `Last cloud vault backup: ${cs.last_sync_at}` : 'Cloud vault backup active on every write';
+        } else {
+          backupPill.textContent = '💾 Local Snapshots';
+          backupPill.title = 'Atomic rolling local snapshots saved on every write';
+        }
+      }
+      const fyQuery = `?fy=${encodeURIComponent(activeFy)}`;
+      ['hdr-btn-claim-pdf', 'ro-btn-claim-pdf', 'tab-btn-claim-pdf'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.href = '/api/download-claim-pdf' + fyQuery;
+      });
+      ['hdr-btn-excel', 'ro-btn-excel'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.href = '/api/download-excel' + fyQuery;
+      });
+      const ledViewBtn = document.getElementById('btn-view-ledger-pdf');
+      if (ledViewBtn && appState.ledger_pdf_name) {
+        ledViewBtn.href = `/api/view-pdf?doc=${encodeURIComponent(appState.ledger_pdf_name.replace('.pdf', ''))}`;
+      }
       if (fLedgerSub) fLedgerSub.textContent = `Official closing credit in ${firmName}'s favor`;
 
       if (user) {
@@ -3515,7 +3728,9 @@ HTML_CONTENT = """<!DOCTYPE html>
       if (chip) chip.innerHTML = '⏳ Auto-Detecting &amp; Processing...';
       
       try {
-        const res = await fetch(endpoint || '/api/upload-document', { method: 'POST', body: formData });
+        const targetEp = endpoint || '/api/upload-document';
+        const uploadUrl = `${targetEp}${targetEp.includes('?') ? '&' : '?'}fy=${encodeURIComponent(getActiveFy())}`;
+        const res = await fetch(uploadUrl, { method: 'POST', body: formData });
         if (res.status === 401) { window.location.href = '/login'; return; }
         const result = await res.json();
         if (result.success) {
@@ -3884,6 +4099,7 @@ HTML_CONTENT = """<!DOCTYPE html>
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            fy: getActiveFy(),
             invoice_no: currentInvoiceNo,
             rates,
             agreed_fe_rate,
@@ -3996,7 +4212,10 @@ HTML_CONTENT = """<!DOCTYPE html>
           const lastLogin = u.last_login ? u.last_login.replace('T', ' ').slice(0, 16) : 'Never';
           html += `<tr>
             <td class="mono bold">${escHtml(u.username)} ${isSelf ? '<span class="badge badge-info" style="font-size:9px;">YOU</span>' : ''}</td>
-            <td>${escHtml(u.name || u.username)}</td>
+            <td>
+              <div>${escHtml(u.name || u.username)}</div>
+              ${u.email ? `<div style="font-size:11px; color:var(--text-muted);">${escHtml(u.email)}</div>` : ''}
+            </td>
             <td>
               <select class="rate-input" style="padding:4px 8px; width:130px; text-align:left;" onchange="updateUserRole('${escHtml(u.username)}', this.value)">
                 <option value="admin" ${u.role === 'admin' ? 'selected' : ''}>🛡️ Admin</option>
@@ -4009,7 +4228,8 @@ HTML_CONTENT = """<!DOCTYPE html>
             </td>
             <td style="font-size:11.5px; color:var(--text-muted);">${escHtml(lastLogin)}</td>
             <td class="center" style="white-space:nowrap;">
-              <button class="btn btn-primary-sm" style="padding:4px 8px; font-size:11px;" onclick="resetUserPassword('${escHtml(u.username)}')" title="Reset Password">🔑 Reset</button>
+              <button class="btn btn-primary-sm" style="padding:4px 8px; font-size:11px;" onclick="sendUserInviteLink('${escHtml(u.username)}')" title="Generate / Email One-Time Password Reset Link">🔗 Reset Link</button>
+              <button class="btn btn-primary-sm" style="padding:4px 8px; font-size:11px; margin-left:4px;" onclick="resetUserPassword('${escHtml(u.username)}')" title="Set Password Directly">🔑 Set Pwd</button>
               ${!isSelf ? `<button class="btn btn-primary-sm" style="padding:4px 8px; font-size:11px; margin-left:4px;" onclick="toggleUserActive('${escHtml(u.username)}', ${!u.active})">${u.active ? '⏸ Disable' : '▶ Enable'}</button>` : ''}
               ${!isSelf ? `<button class="btn btn-primary-sm" style="padding:4px 8px; font-size:11px; margin-left:4px; border-color:rgba(248,113,113,0.4); color:var(--danger);" onclick="deleteUserAccount('${escHtml(u.username)}')">🗑</button>` : ''}
             </td>
@@ -4021,28 +4241,54 @@ HTML_CONTENT = """<!DOCTYPE html>
       }
     }
 
+    async function sendUserInviteLink(username) {
+      try {
+        const res = await fetch('/api/users/invite-link', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username })
+        });
+        if (res.status === 401) { window.location.href = '/login'; return; }
+        const data = await res.json();
+        if (data.success) {
+          const emNote = data.emailed ? ' (also emailed automatically)' : ' (copy link below to share)';
+          showUsersMsg(true, `🔗 One-time password link for '${username}'${emNote}: ${data.reset_url}`);
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(data.reset_url).catch(() => {});
+          }
+        } else {
+          showUsersMsg(false, '❌ ' + (data.error || 'Could not create link'));
+        }
+      } catch (e) {
+        showUsersMsg(false, 'Network error: ' + e);
+      }
+    }
+
     async function createUserAccount() {
       const username = document.getElementById('newUsername').value.trim();
       const name = document.getElementById('newDisplayName').value.trim();
+      const email = document.getElementById('newUserEmail') ? document.getElementById('newUserEmail').value.trim() : '';
       const role = document.getElementById('newUserRole').value;
       const password = document.getElementById('newUserPwd').value;
-      if (!username || !password) {
-        showUsersMsg(false, 'Login ID and Password are required.');
+      if (!username || (!password && !email)) {
+        showUsersMsg(false, 'Login ID and either Password or Email are required.');
         return;
       }
       try {
         const res = await fetch('/api/users/create', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username, name: name || username, role, password })
+          body: JSON.stringify({ username, name: name || username, email, role, password })
         });
         if (res.status === 401) { window.location.href = '/login'; return; }
         const data = await res.json();
         if (data.success) {
           document.getElementById('newUsername').value = '';
           document.getElementById('newDisplayName').value = '';
+          if (document.getElementById('newUserEmail')) document.getElementById('newUserEmail').value = '';
           document.getElementById('newUserPwd').value = '';
-          showUsersMsg(true, `✅ Created user '${data.user.username}' with role '${data.user.role.toUpperCase()}'.`);
+          const linkNote = data.invite_url ? ` · Onboarding Link${data.emailed ? ' (Emailed)' : ''}: ${data.invite_url}` : '';
+          showUsersMsg(true, `✅ Created user '${data.user.username}' (${data.user.role.toUpperCase()})${linkNote}`);
           loadUsersTable();
         } else {
           showUsersMsg(false, '❌ ' + (data.error || 'Could not create user'));
@@ -4231,7 +4477,7 @@ HTML_CONTENT = """<!DOCTYPE html>
         const res = await fetch('/api/audit-log/restore', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ entry_id: entryId })
+          body: JSON.stringify({ entry_id: entryId, fy: getActiveFy() })
         });
         if (res.status === 401) { window.location.href = '/login'; return; }
         const data = await res.json();
@@ -4321,15 +4567,19 @@ HTML_CONTENT = """<!DOCTYPE html>
         (data.firms || []).forEach(f => {
           const portalPath = f.firm_id === 'mehta_impex' ? '/login' : `/firm/${encodeURIComponent(f.firm_id)}`;
           const primaryTag = f.is_primary ? ' <span class="badge badge-info" style="font-size:9.5px; margin-left:4px;">PRIMARY</span>' : '';
+          const lockInfo = f.customer_no ? `<span class="badge badge-success" style="font-size:10px;">🔒 ${escHtml(f.customer_no)}</span>` : '<span style="color:var(--text-muted);">-</span>';
+          const gstNote = f.gstin ? `<div style="font-size:10.5px; color:var(--text-muted);">${escHtml(f.gstin)}</div>` : '';
+          const fysNote = (f.active_fys && f.active_fys.length) ? `<div style="font-size:10.5px; color:var(--text-muted); margin-top:2px;">FYs: ${escHtml(f.active_fys.join(', '))}</div>` : '';
           html += `<tr>
             <td>
               <div style="font-weight:800;">${escHtml(f.firm_name)}${primaryTag}</div>
               <div style="font-size:11px; color:var(--text-muted);">${escHtml(f.tagline || '-')}</div>
             </td>
             <td class="mono bold">${escHtml(f.firm_id)}</td>
-            <td class="mono">${escHtml(f.customer_no || '-')}</td>
+            <td class="mono">${lockInfo}${gstNote}</td>
             <td class="center" style="font-size:11.5px;">
               <strong>${f.user_count || 0}</strong> Users · <strong>${f.invoice_count || 0}</strong> Inv · <strong>${f.cn_count || 0}</strong> CN
+              ${fysNote}
             </td>
             <td style="font-size:11.5px;">
               <a href="${portalPath}" target="_blank" class="pdf-pill" style="font-size:11px;">🔗 ${escHtml(portalPath)}</a>
@@ -4339,7 +4589,8 @@ HTML_CONTENT = """<!DOCTYPE html>
               <span class="badge ${f.active ? 'badge-success' : 'badge-danger'}">${f.active ? 'Active' : 'Suspended'}</span>
             </td>
             <td class="center" style="white-space:nowrap;">
-              <button class="btn btn-primary-sm" style="padding:4px 8px; font-size:11px;" onclick="editFirmPrompt('${escHtml(f.firm_id)}', '${escHtml(f.firm_name)}', '${escHtml(f.tagline || '')}', '${escHtml(f.customer_no || '')}')">✏️ Edit</button>
+              <button class="btn btn-primary-sm" style="padding:4px 8px; font-size:11px;" onclick="sendFirmInviteLink('${escHtml(f.firm_id)}')" title="Generate / Email Admin Onboarding Link">🔗 Invite</button>
+              <button class="btn btn-primary-sm" style="padding:4px 8px; font-size:11px; margin-left:4px;" onclick="editFirmPrompt('${escHtml(f.firm_id)}', '${escHtml(f.firm_name)}', '${escHtml(f.tagline || '')}', '${escHtml(f.customer_no || '')}', '${escHtml(f.gstin || '')}')">✏️ Edit</button>
               ${!f.is_primary ? `<button class="btn btn-primary-sm" style="padding:4px 8px; font-size:11px; margin-left:4px;" onclick="toggleFirmActive('${escHtml(f.firm_id)}', ${!f.active})">${f.active ? '⏸ Suspend' : '▶ Activate'}</button>` : ''}
             </td>
           </tr>`;
@@ -4350,22 +4601,47 @@ HTML_CONTENT = """<!DOCTYPE html>
       }
     }
 
+    async function sendFirmInviteLink(firm_id) {
+      try {
+        const res = await fetch('/api/firms/invite-link', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ firm_id })
+        });
+        if (res.status === 401) { window.location.href = '/login'; return; }
+        const data = await res.json();
+        if (data.success) {
+          const emNote = data.emailed ? ' (emailed automatically)' : ' (copy link below to share)';
+          showFirmsMsg(true, `🔗 Onboarding / Reset Link for '${firm_id}' (${data.username})${emNote}: ${data.reset_url}`);
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(data.reset_url).catch(() => {});
+          }
+        } else {
+          showFirmsMsg(false, '❌ ' + (data.error || 'Could not generate invite link'));
+        }
+      } catch (e) {
+        showFirmsMsg(false, 'Network error: ' + e);
+      }
+    }
+
     async function createSaaSFirm() {
       const firm_name = document.getElementById('newFirmName').value.trim();
       const firm_id = document.getElementById('newFirmId').value.trim();
       const tagline = document.getElementById('newFirmTagline').value.trim();
       const customer_no = document.getElementById('newFirmCustNo').value.trim();
+      const gstin = document.getElementById('newFirmGstin') ? document.getElementById('newFirmGstin').value.trim() : '';
       const admin_username = document.getElementById('newFirmAdminUser').value.trim();
+      const admin_email = document.getElementById('newFirmAdminEmail') ? document.getElementById('newFirmAdminEmail').value.trim() : '';
       const admin_password = document.getElementById('newFirmAdminPwd').value;
-      if (!firm_name || !firm_id || !admin_username || !admin_password) {
-        showFirmsMsg(false, 'Firm Name, Firm ID, Admin Login ID, and Password are required.');
+      if (!firm_name || !firm_id || !admin_username || (!admin_password && !admin_email)) {
+        showFirmsMsg(false, 'Firm Name, Firm ID, Admin Login ID, and Password (or Admin Email) are required.');
         return;
       }
       try {
         const res = await fetch('/api/firms/create', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ firm_id, firm_name, tagline, customer_no, admin_username, admin_password })
+          body: JSON.stringify({ firm_id, firm_name, tagline, customer_no, gstin, admin_username, admin_email, admin_password })
         });
         if (res.status === 401) { window.location.href = '/login'; return; }
         const data = await res.json();
@@ -4375,10 +4651,13 @@ HTML_CONTENT = """<!DOCTYPE html>
           delete document.getElementById('newFirmId').dataset.touched;
           document.getElementById('newFirmTagline').value = '';
           document.getElementById('newFirmCustNo').value = '';
+          if (document.getElementById('newFirmGstin')) document.getElementById('newFirmGstin').value = '';
           document.getElementById('newFirmAdminUser').value = '';
+          if (document.getElementById('newFirmAdminEmail')) document.getElementById('newFirmAdminEmail').value = '';
           document.getElementById('newFirmAdminPwd').value = '';
           const portalUrl = window.location.origin + `/firm/${encodeURIComponent(data.firm.firm_id)}`;
-          showFirmsMsg(true, `✅ Created firm '${data.firm.firm_name}'! Share dedicated login URL: ${portalUrl} (Login ID: ${data.admin_user.username})`);
+          const invNote = data.invite_url ? ` · Onboarding Link${data.emailed ? ' (Emailed)' : ''}: ${data.invite_url}` : '';
+          showFirmsMsg(true, `✅ Created firm '${data.firm.firm_name}'! Portal URL: ${portalUrl} (Login ID: ${data.admin_user.username})${invNote}`);
           loadFirmsTable();
         } else {
           showFirmsMsg(false, '❌ ' + (data.error || 'Could not create firm'));
@@ -4408,18 +4687,20 @@ HTML_CONTENT = """<!DOCTYPE html>
       }
     }
 
-    async function editFirmPrompt(firm_id, curName, curTagline, curCustNo) {
+    async function editFirmPrompt(firm_id, curName, curTagline, curCustNo, curGstin = '') {
       const firm_name = prompt('Firm Display Name:', curName);
       if (firm_name === null) return;
       const tagline = prompt('Location / Tagline:', curTagline);
       if (tagline === null) return;
-      const customer_no = prompt('GGL Customer No. (optional):', curCustNo);
+      const customer_no = prompt('GGL Customer No. (for PDF Lock):', curCustNo);
       if (customer_no === null) return;
+      const gstin = prompt('Firm GSTIN (optional PDF Lock):', curGstin);
+      if (gstin === null) return;
       try {
         const res = await fetch('/api/firms/update', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ firm_id, firm_name, tagline, customer_no })
+          body: JSON.stringify({ firm_id, firm_name, tagline, customer_no, gstin })
         });
         if (res.status === 401) { window.location.href = '/login'; return; }
         const data = await res.json();
@@ -4431,7 +4712,7 @@ HTML_CONTENT = """<!DOCTYPE html>
           showFirmsMsg(false, '❌ ' + (data.error || 'Update failed'));
         }
       } catch (e) {
-        showFirmsMsg(false, 'Network error: ' + e);
+        showUsersMsg && showFirmsMsg(false, 'Network error: ' + e);
       }
     }
 
@@ -4549,6 +4830,82 @@ def _build_invoice_rate_changes(prev_snap: dict, new_inv: dict) -> list:
     return changes
 
 
+RESET_PASSWORD_HTML = """<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Set Password | GGL-Recon</title>
+  <style>
+    body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; background:#060B17; color:#F1F5F9; font-family:system-ui,-apple-system,sans-serif; }
+    .card { width:100%; max-width:440px; background:rgba(13,21,40,0.94); border:1px solid rgba(56,189,248,0.28); border-radius:20px; padding:32px; box-shadow:0 24px 60px rgba(0,0,0,0.5); }
+    h1 { margin:0 0 8px; font-size:22px; }
+    p { margin:0 0 18px; font-size:13px; color:#94A3B8; line-height:1.5; }
+    label { display:block; font-size:11px; font-weight:700; text-transform:uppercase; color:#94A3B8; margin-bottom:6px; }
+    input { width:100%; box-sizing:border-box; padding:11px 12px; border-radius:10px; border:1px solid rgba(148,163,184,0.24); background:rgba(30,43,76,0.55); color:#F1F5F9; font-size:14px; margin-bottom:14px; }
+    button { width:100%; padding:12px; border-radius:10px; border:none; background:linear-gradient(135deg,#0284C7,#2563EB); color:white; font-weight:700; font-size:14px; cursor:pointer; }
+    .msg { padding:10px 12px; border-radius:10px; font-size:12.5px; margin-bottom:14px; display:none; }
+    .err { background:rgba(239,68,68,0.16); border:1px solid rgba(248,113,113,0.4); color:#FCA5A5; }
+    .ok { background:rgba(16,185,129,0.16); border:1px solid rgba(52,211,153,0.4); color:#6EE7B7; }
+    a { color:#38BDF8; text-decoration:none; font-weight:700; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>🔐 __RESET_TITLE__</h1>
+    <p>__RESET_SUBTITLE__</p>
+    <div id="reset-msg" class="msg __INIT_MSG_CLASS__" style="display:__INIT_MSG_DISP__;">__INIT_MSG_TEXT__</div>
+    <form id="reset-form" style="display:__FORM_DISP__;" onsubmit="completeReset(event)">
+      <input type="hidden" id="reset-token" value="__RESET_TOKEN__">
+      <label for="pwd1">New Password (min 4 characters)</label>
+      <input type="password" id="pwd1" minlength="4" required autofocus placeholder="Enter new password">
+      <label for="pwd2">Confirm Password</label>
+      <input type="password" id="pwd2" minlength="4" required placeholder="Re-enter password">
+      <button type="submit" id="save-btn">✅ Save Password &amp; Continue</button>
+    </form>
+    <div style="margin-top:16px; text-align:center; font-size:12.5px;"><a href="__LOGIN_URL__">← Back to Sign In</a></div>
+  </div>
+  <script>
+    async function completeReset(e) {
+      e.preventDefault();
+      const box = document.getElementById('reset-msg');
+      const p1 = document.getElementById('pwd1').value;
+      const p2 = document.getElementById('pwd2').value;
+      if (p1 !== p2) {
+        box.className = 'msg err'; box.textContent = 'Passwords do not match.'; box.style.display = 'block'; return;
+      }
+      const btn = document.getElementById('save-btn');
+      btn.disabled = true; btn.textContent = '⏳ Saving Password...';
+      try {
+        const res = await fetch('/api/reset-password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: document.getElementById('reset-token').value, new_password: p1 })
+        });
+        const data = await res.json();
+        if (data.success) {
+          box.className = 'msg ok';
+          box.textContent = '✅ Password saved! Redirecting to login...';
+          box.style.display = 'block';
+          document.getElementById('reset-form').style.display = 'none';
+          setTimeout(() => { window.location.href = data.redirect_url || '/login'; }, 1200);
+        } else {
+          box.className = 'msg err';
+          box.textContent = '⚠️ ' + (data.error || 'Could not reset password.');
+          box.style.display = 'block';
+          btn.disabled = false; btn.textContent = '✅ Save Password & Continue';
+        }
+      } catch (err) {
+        box.className = 'msg err'; box.textContent = 'Network error.'; box.style.display = 'block';
+        btn.disabled = false; btn.textContent = '✅ Save Password & Continue';
+      }
+    }
+  </script>
+</body>
+</html>
+"""
+
+
 def _render_login_html(firm_meta=None):
     """Render login HTML customized either for flagship Mehta Impex or a specific SaaS client firm."""
     if firm_meta and firm_meta.get('firm_id') != PRIMARY_FIRM_ID:
@@ -4608,11 +4965,15 @@ def _render_login_html(firm_meta=None):
 
 
 def _record_and_sync(user, action, category, target, summary, changes=None, snapshot=None, sync_paths=None, client_ip='unknown', ctx=None, root_sync_paths=None):
-    """Write persistent firm-scoped admin audit log entry and atomically sync changed files to private GitHub backup."""
-    target_ctx = ctx or get_tenant_context((user or {}).get('firm_id', PRIMARY_FIRM_ID)) or PRIMARY_CTX
+    """Write persistent firm-scoped admin audit log entry, save rolling local snapshot, and atomically sync to cloud vault."""
+    target_ctx = ctx or get_tenant_context((user or {}).get('firm_id', PRIMARY_FIRM_ID), DEFAULT_FY) or PRIMARY_CTX
     t_audit = target_ctx['audit_logger']
     sync_prefix = target_ctx.get('sync_prefix', '')
     sync_enabled = cloud_sync.is_enabled()
+
+    # Save rolling local snapshot before cloud push on state/security changes
+    tenant_manager.save_rolling_backup(target_ctx['firm_id'], action, fy_id=target_ctx.get('fy', DEFAULT_FY))
+
     entry = t_audit.record(
         user=user,
         action=action,
@@ -4623,7 +4984,7 @@ def _record_and_sync(user, action, category, target, summary, changes=None, snap
         snapshot=snapshot,
         client_ip=client_ip,
         cloud_synced=sync_enabled,
-        cloud_info=('Synced to private GitHub vault' if sync_enabled else 'Saved to local disk'),
+        cloud_info=('Synced to private GitHub vault' if sync_enabled else 'Saved to local disk + rolling snapshot'),
     )
     tenant_rel_paths = list(sync_paths or [])
     if 'audit_log.json' not in tenant_rel_paths:
@@ -4644,15 +5005,122 @@ def _record_and_sync(user, action, category, target, summary, changes=None, snap
         synced, sync_info = cloud_sync.push_files(
             DATA_DIR,
             final_paths,
-            f"[{action}] [{target_ctx['firm_id']}] {target} by {(user or {}).get('username', 'system')}"
+            f"[{action}] [{target_ctx['firm_id']}/{target_ctx.get('fy', DEFAULT_FY)}] {target} by {(user or {}).get('username', 'system')}"
         )
         if not synced:
-            t_audit.mark_cloud_status(entry['id'], False, sync_info)
+            t_audit.mark_cloud_status(entry['id'], False, f"Queued for auto-retry ({sync_info})")
         return entry, synced, sync_info
-    return entry, False, 'Local disk only'
+    return entry, False, 'Local disk + rolling snapshot'
+
+
+def _build_app_base_url(handler) -> str:
+    env_url = os.environ.get('APP_BASE_URL', '').strip().rstrip('/')
+    if env_url:
+        return env_url
+    host = (handler.headers.get('Host') or f"127.0.0.1:{PORT}").strip()
+    proto = (handler.headers.get('X-Forwarded-Proto') or '').strip().lower()
+    if proto not in ('http', 'https'):
+        proto = 'https' if 'onrender.com' in host.lower() else 'http'
+    return f"{proto}://{host}"
+
+
+def _deliver_reset_or_invite(base_url: str, target_user: dict, firm_meta: dict, raw_token: str, purpose: str = 'onboarding'):
+    reset_url = f"{base_url}/reset-password?token={quote(raw_token)}"
+    to_email = (target_user or {}).get('email', '').strip()
+    firm_name = (firm_meta or {}).get('firm_name') or (target_user or {}).get('firm_id', 'GGL-Recon')
+    fid = (firm_meta or {}).get('firm_id') or PRIMARY_FIRM_ID
+    portal_url = f"{base_url}/login" if fid == PRIMARY_FIRM_ID else f"{base_url}/firm/{quote(fid)}"
+    uname = (target_user or {}).get('username', '')
+    emailed = False
+    email_info = 'No email address on account'
+
+    if to_email and mailer.is_configured():
+        subj = (
+            f"Welcome to {firm_name} on GGL-Recon — Set Your Password"
+            if purpose == 'onboarding'
+            else f"{firm_name} GGL-Recon Password Reset Request"
+        )
+        txt = (
+            f"Hello {target_user.get('name', uname)},\n\n"
+            f"Workspace: {firm_name} ({fid})\n"
+            f"Login ID: {uname}\n"
+            f"Portal URL: {portal_url}\n\n"
+            f"Use this secure single-use link to set your password:\n{reset_url}\n\n"
+            f"If you did not request this, you can safely ignore this message."
+        )
+        emailed, email_info = mailer.send_email(to_email, subj, txt)
+    elif to_email:
+        email_info = 'SMTP not configured on server — copy link to share'
+    return reset_url, emailed, email_info
+
+
+def _verify_and_lock_customer_pdf(ctx: dict, parsed_doc: dict, user: dict, client_ip: str):
+    """Enforce strict GGL Customer Code & GSTIN PDF lock per firm; auto-lock on 1st verified PDF if unset."""
+    fid = ctx['firm_id']
+    meta = ctx['meta']
+    parsed_cno = normalize_customer_no(parsed_doc.get('customer_no', ''))
+    parsed_gst = (parsed_doc.get('gstin') or '').strip().upper()
+    exp_cno = normalize_customer_no(meta.get('customer_no', ''))
+    exp_gst = (meta.get('gstin') or '').strip().upper()
+
+    if exp_cno and parsed_cno and parsed_cno != exp_cno:
+        msg = (
+            f"Customer Code PDF Lock: Uploaded PDF belongs to GGL Customer No. #{parsed_cno}, "
+            f"whereas '{meta.get('firm_name')}' is locked to #{exp_cno}. Upload rejected."
+        )
+        _record_and_sync(
+            user, 'UPLOAD_BLOCKED_LOCK', 'security', f"GGL Customer #{parsed_cno}",
+            msg,
+            changes=[
+                {'field': 'expected_customer_no', 'label': 'Workspace Customer No.', 'old_value': exp_cno, 'new_value': parsed_cno}
+            ],
+            ctx=ctx, client_ip=client_ip,
+        )
+        return False, msg, []
+
+    if exp_gst and parsed_gst and parsed_gst != exp_gst:
+        msg = (
+            f"GSTIN PDF Lock: Uploaded PDF has buyer GSTIN {parsed_gst}, "
+            f"whereas '{meta.get('firm_name')}' is locked to {exp_gst}. Upload rejected."
+        )
+        _record_and_sync(
+            user, 'UPLOAD_BLOCKED_LOCK', 'security', f"GSTIN {parsed_gst}",
+            msg,
+            changes=[
+                {'field': 'expected_gstin', 'label': 'Workspace GSTIN', 'old_value': exp_gst, 'new_value': parsed_gst}
+            ],
+            ctx=ctx, client_ip=client_ip,
+        )
+        return False, msg, []
+
+    root_sync = []
+    if parsed_cno and not exp_cno:
+        conflict = tenant_manager.find_firm_by_customer_no(parsed_cno, exclude_firm_id=fid)
+        if conflict:
+            msg = (
+                f"Customer Code PDF Lock: GGL Customer No. #{parsed_cno} belongs to another registered firm "
+                f"('{conflict.get('firm_name')}'). Upload rejected to prevent cross-firm data mixing."
+            )
+            _record_and_sync(
+                user, 'UPLOAD_BLOCKED_LOCK', 'security', f"GGL Customer #{parsed_cno}",
+                msg, ctx=ctx, client_ip=client_ip,
+            )
+            return False, msg, []
+        upd, u_err = tenant_manager.update_firm(fid, customer_no=parsed_cno, gstin=(parsed_gst if (parsed_gst and not exp_gst) else None))
+        if upd and not u_err:
+            ctx['meta'] = upd
+            root_sync.append('firms.json')
+    elif parsed_gst and not exp_gst:
+        upd, u_err = tenant_manager.update_firm(fid, gstin=parsed_gst)
+        if upd and not u_err:
+            ctx['meta'] = upd
+            root_sync.append('firms.json')
+
+    return True, None, root_sync
+
 
 def get_full_state_dict(user=None, ctx=None):
-    target_ctx = ctx or get_tenant_context((user or {}).get('firm_id', PRIMARY_FIRM_ID)) or PRIMARY_CTX
+    target_ctx = ctx or get_tenant_context((user or {}).get('firm_id', PRIMARY_FIRM_ID), DEFAULT_FY) or PRIMARY_CTX
     t_engine = target_ctx['engine']
     with target_ctx['mutation_lock']:
         t_engine.load()
@@ -4673,6 +5141,11 @@ def get_full_state_dict(user=None, ctx=None):
     return {
         'current_user': user,
         'firm': target_ctx['meta'],
+        'fy': target_ctx.get('fy', DEFAULT_FY),
+        'fy_label': target_ctx.get('fy_label', 'FY 2026–27'),
+        'ledger_pdf_name': target_ctx.get('ledger_pdf_name', 'GGL_LEDGER_26_27.pdf'),
+        'cloud_sync': cloud_sync.get_status(),
+        'smtp_configured': mailer.is_configured(),
         'roles': ROLES,
         'invoices': t_engine.invoices,
         'credit_notes': t_engine.credit_notes,
@@ -4736,10 +5209,10 @@ class RequestHandler(BaseHTTPRequestHandler):
             return None
         return auth_manager.get_session_user(token, tenant_manager=tenant_manager)
 
-    def _get_current_tenant_context(self, user):
+    def _get_current_tenant_context(self, user, fy_id: str = DEFAULT_FY):
         if not user:
             return None
-        ctx = get_tenant_context(user.get('firm_id'))
+        ctx = get_tenant_context(user.get('firm_id'), fy_id=fy_id or DEFAULT_FY)
         if not ctx or not ctx['meta'].get('active', True):
             return None
         return ctx
@@ -4868,6 +5341,43 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._send_security_headers()
             self.end_headers()
             self.wfile.write(_render_login_html(firm_meta).encode('utf-8'))
+        elif parsed_path == '/reset-password':
+            tok = query_params.get('token', [''])[0].strip()
+            meta, t_err = auth_manager.validate_reset_token(tok)
+            if t_err or not meta:
+                html_out = (
+                    RESET_PASSWORD_HTML
+                    .replace('__RESET_TITLE__', 'Link Expired or Invalid')
+                    .replace('__RESET_SUBTITLE__', 'Please ask your firm Administrator or use Forgot Password on the login page to request a new link.')
+                    .replace('__INIT_MSG_CLASS__', 'err')
+                    .replace('__INIT_MSG_DISP__', 'block')
+                    .replace('__INIT_MSG_TEXT__', html_lib.escape(t_err or 'Invalid token.'))
+                    .replace('__FORM_DISP__', 'none')
+                    .replace('__RESET_TOKEN__', '')
+                    .replace('__LOGIN_URL__', '/login')
+                )
+            else:
+                f_meta = tenant_manager.get_firm(meta['firm_id']) or {}
+                f_name = html_lib.escape(f_meta.get('firm_name') or meta['firm_id'])
+                u_disp = html_lib.escape(f"{meta['name']} ({meta['username']})")
+                l_url = '/login' if meta['firm_id'] == PRIMARY_FIRM_ID else f"/firm/{quote(meta['firm_id'])}"
+                html_out = (
+                    RESET_PASSWORD_HTML
+                    .replace('__RESET_TITLE__', f"Set Password — {f_name}")
+                    .replace('__RESET_SUBTITLE__', f"Setting password for account <strong>{u_disp}</strong> in <strong>{f_name}</strong>.")
+                    .replace('__INIT_MSG_CLASS__', 'ok')
+                    .replace('__INIT_MSG_DISP__', 'none')
+                    .replace('__INIT_MSG_TEXT__', '')
+                    .replace('__FORM_DISP__', 'block')
+                    .replace('__RESET_TOKEN__', html_lib.escape(tok))
+                    .replace('__LOGIN_URL__', l_url)
+                )
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(html_out.encode('utf-8'))
         elif parsed_path == '/' or parsed_path == '/index.html':
             user = self._get_current_user()
             ctx = self._get_current_tenant_context(user)
@@ -4899,7 +5409,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             user = self._require_auth_api('view')
             if not user:
                 return
-            ctx = self._get_current_tenant_context(user)
+            req_fy = query_params.get('fy', [DEFAULT_FY])[0]
+            ctx = self._get_current_tenant_context(user, fy_id=req_fy)
             if not ctx:
                 self._send_json(403, {'success': False, 'error': 'Firm workspace is inactive or missing.'})
                 return
@@ -4955,22 +5466,30 @@ class RequestHandler(BaseHTTPRequestHandler):
             user = self._require_auth_api('manage_users')
             if not user:
                 return
-            ctx = self._get_current_tenant_context(user)
+            req_fy = query_params.get('fy', ['all'])[0]
+            ctx = self._get_current_tenant_context(user, fy_id=DEFAULT_FY)
             if not ctx:
                 self._send_json(403, {'success': False, 'error': 'Firm workspace is inactive or missing.'})
                 return
-            t_engine = ctx['engine']
+            fys_to_dump = tenant_manager.get_firm_fys(ctx['firm_id']) if req_fy == 'all' else [normalize_fy_id(req_fy) or DEFAULT_FY]
+            fy_states = {}
             with ctx['mutation_lock']:
-                t_engine.load()
+                for fy_item in fys_to_dump:
+                    f_ctx = get_tenant_context(ctx['firm_id'], fy_item)
+                    if f_ctx:
+                        f_ctx['engine'].load()
+                        fy_states[fy_item] = {
+                            'invoices': f_ctx['engine'].invoices,
+                            'credit_notes': f_ctx['engine'].credit_notes,
+                            'ledger': f_ctx['engine'].ledger,
+                        }
+                primary_state = fy_states.get(DEFAULT_FY) or next(iter(fy_states.values()), {})
                 backup_payload = {
                     'firm': ctx['meta'],
                     'exported_at': datetime.now().isoformat(),
                     'exported_by': user.get('username'),
-                    'recon_state': {
-                        'invoices': t_engine.invoices,
-                        'credit_notes': t_engine.credit_notes,
-                        'ledger': t_engine.ledger,
-                    },
+                    'recon_state': primary_state,
+                    'fy_states': fy_states,
                     'audit_log': ctx['audit_logger'].list_entries(limit=1000),
                 }
             raw_bytes = json.dumps(backup_payload, indent=2).encode('utf-8')
@@ -4982,6 +5501,51 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._send_security_headers()
             self.end_headers()
             self.wfile.write(raw_bytes)
+        elif parsed_path == '/api/backup-zip':
+            user = self._require_auth_api('manage_users')
+            if not user:
+                return
+            ctx = self._get_current_tenant_context(user, fy_id=DEFAULT_FY)
+            if not ctx:
+                self._send_json(403, {'success': False, 'error': 'Firm workspace is inactive or missing.'})
+                return
+            buf = io.BytesIO()
+            tdir = ctx['data_dir']
+            fid = ctx['firm_id']
+            fys = tenant_manager.get_firm_fys(fid)
+            with ctx['mutation_lock']:
+                with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+                    manifest = {
+                        'firm': ctx['meta'],
+                        'financial_years': fys,
+                        'exported_at': datetime.now().isoformat(),
+                        'exported_by': user.get('username'),
+                        'cloud_sync': cloud_sync.get_status(),
+                    }
+                    zf.writestr('manifest.json', json.dumps(manifest, indent=2))
+                    for fy_item in fys:
+                        rel_s = tenant_manager.get_state_rel_name(fy_item)
+                        full_s = os.path.join(tdir, rel_s)
+                        if os.path.isfile(full_s):
+                            zf.write(full_s, arcname=rel_s)
+                    audit_p = os.path.join(tdir, 'audit_log.json')
+                    if os.path.isfile(audit_p):
+                        zf.write(audit_p, arcname='audit_log.json')
+                    pdf_dir = ctx['pdf_store_dir']
+                    if os.path.isdir(pdf_dir):
+                        for fn in sorted(os.listdir(pdf_dir)):
+                            fp = os.path.join(pdf_dir, fn)
+                            if os.path.isfile(fp) and fn.lower().endswith('.pdf'):
+                                zf.write(fp, arcname=f"pdf_store/{fn}")
+            zip_bytes = buf.getvalue()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/zip')
+            fname_prefix = 'GGL_Full_Backup' if fid == PRIMARY_FIRM_ID else f"GGL_Full_Backup_{fid}"
+            self.send_header('Content-Disposition', f'attachment; filename="{fname_prefix}_{datetime.now().strftime("%Y%m%d")}.zip"')
+            self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(zip_bytes)
         elif parsed_path == '/api/view-pdf':
             user = self._get_current_user()
             ctx = self._get_current_tenant_context(user)
@@ -5026,17 +5590,20 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self.send_error(404, f"PDF for document {clean_doc} not found")
         elif parsed_path == '/api/download-excel':
             user = self._get_current_user()
-            ctx = self._get_current_tenant_context(user)
+            req_fy = query_params.get('fy', [DEFAULT_FY])[0]
+            ctx = self._get_current_tenant_context(user, fy_id=req_fy)
             if not user or not ctx:
                 self._redirect('/login')
                 return
+            fy_meta = dict(ctx['meta'])
+            fy_meta['fy_label'] = ctx['fy_label']
             with ctx['mutation_lock']:
                 ctx['engine'].load()
-                generate_reconciliation_workbook(ctx['engine'], ctx['excel_path'], firm_meta=ctx['meta'])
+                generate_reconciliation_workbook(ctx['engine'], ctx['excel_path'], firm_meta=fy_meta)
             if os.path.exists(ctx['excel_path']):
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-                dl_name = 'GGL_Master_Reconciliation.xlsx' if ctx['firm_id'] == PRIMARY_FIRM_ID else f"GGL_Master_Reconciliation_{ctx['firm_id']}.xlsx"
+                dl_name = f"GGL_Master_Reconciliation_{ctx['fy']}.xlsx" if (ctx['firm_id'] == PRIMARY_FIRM_ID and ctx['fy'] != DEFAULT_FY) else ('GGL_Master_Reconciliation.xlsx' if ctx['firm_id'] == PRIMARY_FIRM_ID else f"GGL_Master_Reconciliation_{ctx['firm_id']}_{ctx['fy']}.xlsx")
                 self.send_header('Content-Disposition', f'attachment; filename="{dl_name}"')
                 self._send_security_headers()
                 self.end_headers()
@@ -5046,17 +5613,20 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self.send_error(404, "Excel file not found")
         elif parsed_path == '/api/download-claim-pdf':
             user = self._get_current_user()
-            ctx = self._get_current_tenant_context(user)
+            req_fy = query_params.get('fy', [DEFAULT_FY])[0]
+            ctx = self._get_current_tenant_context(user, fy_id=req_fy)
             if not user or not ctx:
                 self._redirect('/login')
                 return
+            fy_meta = dict(ctx['meta'])
+            fy_meta['fy_label'] = ctx['fy_label']
             with ctx['mutation_lock']:
                 ctx['engine'].load()
-                generate_monthly_claim_pdf(ctx['engine'], ctx['claim_pdf_path'], firm_meta=ctx['meta'])
+                generate_monthly_claim_pdf(ctx['engine'], ctx['claim_pdf_path'], firm_meta=fy_meta)
             if os.path.exists(ctx['claim_pdf_path']):
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/pdf')
-                dl_pdf_name = 'GGL_Rate_Difference_Claim_Report_FY26-27.pdf' if ctx['firm_id'] == PRIMARY_FIRM_ID else f"GGL_Rate_Difference_Claim_Report_{ctx['firm_id']}.pdf"
+                dl_pdf_name = 'GGL_Rate_Difference_Claim_Report_FY26-27.pdf' if (ctx['firm_id'] == PRIMARY_FIRM_ID and ctx['fy'] == DEFAULT_FY) else f"GGL_Rate_Difference_Claim_Report_{ctx['firm_id']}_{ctx['fy']}.pdf"
                 self.send_header('Content-Disposition', f'inline; filename="{dl_pdf_name}"')
                 self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
                 self._send_security_headers()
@@ -5140,6 +5710,61 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {'success': False, 'error': msg})
             return
 
+        if parsed_path == '/api/forgot-password':
+            req, err = self._read_json_body()
+            if err:
+                msg, code = err
+                self._send_json(code, {'success': False, 'error': msg})
+                return
+            match_user = auth_manager.lookup_user_for_reset(
+                username=req.get('username', ''),
+                email=req.get('email', ''),
+                firm_id=req.get('firm_id', ''),
+                tenant_manager=tenant_manager,
+            )
+            if match_user and mailer.is_configured():
+                raw_tok, u_pub, tok_err = auth_manager.create_reset_token(
+                    match_user['username'], firm_id=match_user['firm_id'], purpose='reset', ttl_seconds=1800
+                )
+                if raw_tok and not tok_err:
+                    f_ctx = get_tenant_context(match_user['firm_id'], DEFAULT_FY) or PRIMARY_CTX
+                    _deliver_reset_or_invite(
+                        _build_app_base_url(self), u_pub, f_ctx['meta'], raw_tok, purpose='reset'
+                    )
+                    _record_and_sync(
+                        u_pub, 'PASSWORD_RESET_EMAIL', 'security', f"User '{u_pub['username']}'",
+                        f"Sent self-service password reset email to registered address.",
+                        ctx=f_ctx, root_sync_paths=['users.json'], client_ip=self._get_client_ip(),
+                    )
+            self._send_json(200, {
+                'success': True,
+                'message': 'If that Login ID and registered email match an active account (and SMTP email is configured), a reset link has been sent. Otherwise ask your firm Admin for a one-time reset link.'
+            })
+            return
+
+        if parsed_path == '/api/reset-password':
+            req, err = self._read_json_body()
+            if err:
+                msg, code = err
+                self._send_json(code, {'success': False, 'error': msg})
+                return
+            u_done, r_err = auth_manager.complete_reset_password(
+                req.get('token', ''),
+                req.get('new_password', ''),
+            )
+            if r_err or not u_done:
+                self._send_json(400, {'success': False, 'error': r_err or 'Invalid or expired token.'})
+                return
+            f_ctx = get_tenant_context(u_done['firm_id'], DEFAULT_FY) or PRIMARY_CTX
+            _record_and_sync(
+                u_done, 'PASSWORD_RESET', 'security', f"User '{u_done['username']}'",
+                f"Account '{u_done['username']}' completed password setup/reset via one-time link.",
+                ctx=f_ctx, root_sync_paths=['users.json'], client_ip=self._get_client_ip(),
+            )
+            redir = '/login' if u_done['firm_id'] == PRIMARY_FIRM_ID else f"/firm/{quote(u_done['firm_id'])}"
+            self._send_json(200, {'success': True, 'redirect_url': redir})
+            return
+
         if parsed_path == '/api/users/create':
             user = self._require_auth_api('manage_users')
             if not user:
@@ -5153,16 +5778,33 @@ class RequestHandler(BaseHTTPRequestHandler):
                 msg, code = err
                 self._send_json(code, {'success': False, 'error': msg})
                 return
+            email_val = (req.get('email') or '').strip().lower()
+            pwd_val = req.get('password') or ''
+            auto_gen = False
+            if not pwd_val and email_val:
+                pwd_val = os.urandom(12).hex()
+                auto_gen = True
             created, c_err = auth_manager.create_user(
                 req.get('username', ''),
                 req.get('name', ''),
                 req.get('role', 'viewer'),
-                req.get('password', ''),
+                pwd_val,
                 firm_id=user['firm_id'],
+                email=email_val,
             )
             if c_err:
                 self._send_json(400, {'success': False, 'error': c_err})
             else:
+                invite_url = None
+                emailed = False
+                if auto_gen or email_val:
+                    raw_tok, _, _ = auth_manager.create_reset_token(
+                        created['username'], firm_id=user['firm_id'], purpose='onboarding', ttl_seconds=86400
+                    )
+                    if raw_tok:
+                        invite_url, emailed, _ = _deliver_reset_or_invite(
+                            _build_app_base_url(self), created, ctx['meta'], raw_tok, purpose='onboarding'
+                        )
                 _record_and_sync(
                     user, 'USER_CREATE', 'security', f"User '{created['username']}'",
                     f"Created user '{created['username']}' with role '{created['role']}'.",
@@ -5171,7 +5813,37 @@ class RequestHandler(BaseHTTPRequestHandler):
                     root_sync_paths=['users.json'],
                     client_ip=self._get_client_ip(),
                 )
-                self._send_json(200, {'success': True, 'user': created})
+                self._send_json(200, {'success': True, 'user': created, 'invite_url': invite_url, 'emailed': emailed})
+            return
+
+        if parsed_path == '/api/users/invite-link':
+            user = self._require_auth_api('manage_users')
+            if not user:
+                return
+            ctx = self._get_current_tenant_context(user)
+            if not ctx:
+                self._send_json(403, {'success': False, 'error': 'Firm workspace is inactive or missing.'})
+                return
+            req, err = self._read_json_body()
+            if err:
+                msg, code = err
+                self._send_json(code, {'success': False, 'error': msg})
+                return
+            raw_tok, target_u, t_err = auth_manager.create_reset_token(
+                req.get('username', ''), firm_id=user['firm_id'], purpose='reset', ttl_seconds=86400
+            )
+            if t_err or not raw_tok:
+                self._send_json(400, {'success': False, 'error': t_err or 'Could not create link.'})
+                return
+            reset_url, emailed, email_info = _deliver_reset_or_invite(
+                _build_app_base_url(self), target_u, ctx['meta'], raw_tok, purpose='reset'
+            )
+            _record_and_sync(
+                user, 'USER_RESET_LINK', 'security', f"User '{target_u['username']}'",
+                f"Generated 24h password reset link for '{target_u['username']}' (emailed={emailed}).",
+                ctx=ctx, root_sync_paths=['users.json'], client_ip=self._get_client_ip(),
+            )
+            self._send_json(200, {'success': True, 'reset_url': reset_url, 'emailed': emailed, 'email_info': email_info})
             return
 
         if parsed_path == '/api/users/update':
@@ -5198,6 +5870,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 active=req.get('active'),
                 new_password=req.get('new_password'),
                 firm_id=fid,
+                email=req.get('email'),
             )
             if u_err:
                 self._send_json(400, {'success': False, 'error': u_err})
@@ -5262,13 +5935,18 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._send_json(code, {'success': False, 'error': msg})
                 return
             admin_uname = (req.get('admin_username') or '').strip().lower()
+            admin_email = (req.get('admin_email') or '').strip().lower()
             admin_pwd = req.get('admin_password') or ''
             admin_name = (req.get('admin_name') or '').strip()
+            auto_gen = False
+            if not admin_pwd and admin_email:
+                admin_pwd = os.urandom(12).hex()
+                auto_gen = True
             if not admin_uname or not admin_uname.replace('_', '').replace('-', '').replace('.', '').isalnum():
                 self._send_json(400, {'success': False, 'error': 'Initial Admin Login ID must be alphanumeric (letters, numbers, _, -, . allowed).'})
                 return
             if len(admin_pwd) < 4:
-                self._send_json(400, {'success': False, 'error': 'Initial Admin Password must be at least 4 characters.'})
+                self._send_json(400, {'success': False, 'error': 'Initial Admin Password must be at least 4 characters (or supply an Admin Email).'})
                 return
 
             created_firm, f_err = tenant_manager.create_firm(
@@ -5276,6 +5954,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 req.get('firm_name', ''),
                 tagline=req.get('tagline', ''),
                 customer_no=req.get('customer_no', ''),
+                gstin=req.get('gstin', ''),
             )
             if f_err:
                 self._send_json(400, {'success': False, 'error': f_err})
@@ -5288,13 +5967,24 @@ class RequestHandler(BaseHTTPRequestHandler):
                 'admin',
                 admin_pwd,
                 firm_id=new_fid,
+                email=admin_email,
             )
             if u_err:
                 self._send_json(400, {'success': False, 'error': u_err})
                 return
 
-            new_ctx = get_tenant_context(new_fid)
+            new_ctx = get_tenant_context(new_fid, DEFAULT_FY)
             new_prefix = new_ctx['sync_prefix'] if new_ctx else f"tenants/{new_fid}/"
+            invite_url = None
+            emailed = False
+            if auto_gen or admin_email:
+                raw_tok, _, _ = auth_manager.create_reset_token(
+                    new_admin['username'], firm_id=new_fid, purpose='onboarding', ttl_seconds=86400
+                )
+                if raw_tok:
+                    invite_url, emailed, _ = _deliver_reset_or_invite(
+                        _build_app_base_url(self), new_admin, created_firm, raw_tok, purpose='onboarding'
+                    )
             if new_ctx:
                 new_ctx['audit_logger'].record(
                     user={'username': 'platform', 'name': 'Platform Provisioner', 'role': 'admin'},
@@ -5322,7 +6012,74 @@ class RequestHandler(BaseHTTPRequestHandler):
                 ],
                 client_ip=self._get_client_ip(),
             )
-            self._send_json(200, {'success': True, 'firm': created_firm, 'admin_user': new_admin})
+            self._send_json(200, {'success': True, 'firm': created_firm, 'admin_user': new_admin, 'invite_url': invite_url, 'emailed': emailed})
+            return
+
+        if parsed_path == '/api/firms/invite-link':
+            user = self._require_auth_api('manage_firms')
+            if not user or not user.get('is_platform_owner'):
+                if user:
+                    self._send_json(403, {'success': False, 'error': 'Only Platform Owner allowed.'})
+                return
+            req, err = self._read_json_body()
+            if err:
+                msg, code = err
+                self._send_json(code, {'success': False, 'error': msg})
+                return
+            fid = normalize_firm_id(req.get('firm_id', ''))
+            f_meta = tenant_manager.get_firm(fid)
+            if not f_meta:
+                self._send_json(404, {'success': False, 'error': 'Firm not found.'})
+                return
+            f_admins = [u for u in auth_manager.list_users(firm_id=fid) if u.get('role') == 'admin' and u.get('active', True)]
+            if not f_admins:
+                self._send_json(400, {'success': False, 'error': f"No active admin user found in firm '{fid}'."})
+                return
+            target_admin = f_admins[0]
+            raw_tok, target_pub, t_err = auth_manager.create_reset_token(
+                target_admin['username'], firm_id=fid, purpose='onboarding', ttl_seconds=86400
+            )
+            if t_err or not raw_tok:
+                self._send_json(400, {'success': False, 'error': t_err or 'Could not create invite link.'})
+                return
+            reset_url, emailed, email_info = _deliver_reset_or_invite(
+                _build_app_base_url(self), target_pub, f_meta, raw_tok, purpose='onboarding'
+            )
+            _record_and_sync(
+                user, 'SAAS_INVITE_LINK', 'security', f"Firm '{fid}' ({target_pub['username']})",
+                f"Generated onboarding/reset link for '{target_pub['username']}' in firm '{fid}' (emailed={emailed}).",
+                ctx=PRIMARY_CTX, root_sync_paths=['users.json'], client_ip=self._get_client_ip(),
+            )
+            self._send_json(200, {'success': True, 'username': target_pub['username'], 'reset_url': reset_url, 'emailed': emailed, 'email_info': email_info})
+            return
+
+        if parsed_path == '/api/firms/add-fy':
+            user = self._require_auth_api('edit_rates')
+            if not user:
+                return
+            ctx = self._get_current_tenant_context(user)
+            if not ctx:
+                self._send_json(403, {'success': False, 'error': 'Firm workspace is inactive or missing.'})
+                return
+            req, err = self._read_json_body()
+            if err:
+                msg, code = err
+                self._send_json(code, {'success': False, 'error': msg})
+                return
+            new_fy, fy_err = tenant_manager.add_firm_fy(ctx['firm_id'], req.get('fy', ''))
+            if fy_err:
+                self._send_json(400, {'success': False, 'error': fy_err})
+                return
+            new_ctx = get_tenant_context(ctx['firm_id'], new_fy)
+            _record_and_sync(
+                user, 'FY_CREATED', 'security', f"Financial Year {fy_display_label(new_fy)}",
+                f"Opened isolated Financial Year workspace {fy_display_label(new_fy)} for '{ctx['meta'].get('firm_name')}'.",
+                ctx=new_ctx,
+                sync_paths=[new_ctx['state_rel']],
+                root_sync_paths=['firms.json'],
+                client_ip=self._get_client_ip(),
+            )
+            self._send_json(200, {'success': True, 'fy': new_fy, 'fy_label': fy_display_label(new_fy)})
             return
 
         if parsed_path == '/api/firms/update':
@@ -5343,6 +6100,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 firm_name=req.get('firm_name'),
                 tagline=req.get('tagline'),
                 customer_no=req.get('customer_no'),
+                gstin=req.get('gstin'),
                 fy_label=req.get('fy_label'),
                 active=req.get('active'),
             )
@@ -5351,7 +6109,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 return
             if req.get('active') is False:
                 auth_manager.revoke_firm_sessions(updated_firm['firm_id'])
-            get_tenant_context(updated_firm['firm_id'])
+            get_tenant_context(updated_firm['firm_id'], DEFAULT_FY)
             _record_and_sync(
                 user, 'SAAS_FIRM_UPDATE', 'security', f"Firm '{updated_firm['firm_name']}' ({updated_firm['firm_id']})",
                 f"Updated SaaS firm '{updated_firm['firm_name']}' (Active: {updated_firm.get('active', True)}).",
@@ -5366,14 +6124,14 @@ class RequestHandler(BaseHTTPRequestHandler):
             user = self._require_auth_api('manage_users')
             if not user:
                 return
-            ctx = self._get_current_tenant_context(user)
-            if not ctx:
-                self._send_json(403, {'success': False, 'error': 'Firm workspace is inactive or missing.'})
-                return
             req, err = self._read_json_body()
             if err:
                 msg, code = err
                 self._send_json(code, {'success': False, 'error': msg})
+                return
+            ctx = self._get_current_tenant_context(user, fy_id=req.get('fy', DEFAULT_FY))
+            if not ctx:
+                self._send_json(403, {'success': False, 'error': 'Firm workspace is inactive or missing.'})
                 return
             entry_id = req.get('entry_id', '')
             entry = ctx['audit_logger'].get_entry(entry_id)
@@ -5386,7 +6144,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             with ctx['mutation_lock']:
                 t_engine.load()
                 if inv_no not in t_engine.invoices:
-                    self._send_json(404, {'success': False, 'error': f'Invoice #{inv_no} not found.'})
+                    self._send_json(404, {'success': False, 'error': f"Invoice #{inv_no} not found in {ctx['fy_label']}."})
                     return
 
                 cur_inv = t_engine.invoices[inv_no]
@@ -5400,7 +6158,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                     agreed_pms_rate=snap.get('agreed_pms_rate'),
                     agreed_pms=snap.get('agreed_pms'),
                 )
-                generate_reconciliation_workbook(t_engine, ctx['excel_path'], firm_meta=ctx['meta'])
+                fy_meta = dict(ctx['meta'])
+                fy_meta['fy_label'] = ctx['fy_label']
+                generate_reconciliation_workbook(t_engine, ctx['excel_path'], firm_meta=fy_meta)
                 new_inv = t_engine.invoices[inv_no]
                 changes = _build_invoice_rate_changes(cur_snapshot, new_inv)
 
@@ -5410,7 +6170,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     f"Restored Invoice #{inv_no} rates from audit entry {entry.get('timestamp_ist', entry_id)}.",
                     changes=changes,
                     snapshot=cur_snapshot,
-                    sync_paths=['recon_state.json'],
+                    sync_paths=[ctx['state_rel']],
                     ctx=ctx,
                     client_ip=self._get_client_ip(),
                 )
@@ -5428,14 +6188,14 @@ class RequestHandler(BaseHTTPRequestHandler):
             user = self._require_auth_api('edit_rates')
             if not user:
                 return
-            ctx = self._get_current_tenant_context(user)
-            if not ctx:
-                self._send_json(403, {'success': False, 'error': 'Firm workspace is inactive or missing.'})
-                return
             req, err = self._read_json_body()
             if err:
                 msg, code = err
                 self._send_json(code, {'success': False, 'error': msg})
+                return
+            ctx = self._get_current_tenant_context(user, fy_id=req.get('fy', DEFAULT_FY))
+            if not ctx:
+                self._send_json(403, {'success': False, 'error': 'Firm workspace is inactive or missing.'})
                 return
 
             inv_no = req.get('invoice_no')
@@ -5450,7 +6210,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             with ctx['mutation_lock']:
                 t_engine.load()
                 if not inv_no or inv_no not in t_engine.invoices:
-                    self._send_json(404, {'success': False, 'error': f'Invoice #{inv_no} not found in database.'})
+                    self._send_json(404, {'success': False, 'error': f"Invoice #{inv_no} not found in {ctx['fy_label']}."})
                     return
 
                 prev_inv = t_engine.invoices[inv_no]
@@ -5466,7 +6226,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                         agreed_pms=agreed_pms,
                         confirm_unchanged=confirm_unchanged
                     )
-                    generate_reconciliation_workbook(t_engine, ctx['excel_path'], firm_meta=ctx['meta'])
+                    fy_meta = dict(ctx['meta'])
+                    fy_meta['fy_label'] = ctx['fy_label']
+                    generate_reconciliation_workbook(t_engine, ctx['excel_path'], firm_meta=fy_meta)
                     new_inv = t_engine.invoices[inv_no]
                     changes = _build_invoice_rate_changes(old_snapshot, new_inv)
 
@@ -5490,7 +6252,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                         summary_txt,
                         changes=changes,
                         snapshot=old_snapshot if changes else None,
-                        sync_paths=['recon_state.json'],
+                        sync_paths=[ctx['state_rel']],
                         ctx=ctx,
                         client_ip=self._get_client_ip(),
                     )
@@ -5509,7 +6271,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             user = self._require_auth_api('upload_docs')
             if not user:
                 return
-            ctx = self._get_current_tenant_context(user)
+            query_p = parse_qs(urlparse(self.path).query)
+            req_fy = query_p.get('fy', [DEFAULT_FY])[0]
+            ctx = self._get_current_tenant_context(user, fy_id=req_fy)
             if not ctx:
                 self._send_json(403, {'success': False, 'error': 'Firm workspace is inactive or missing.'})
                 return
@@ -5590,7 +6354,16 @@ class RequestHandler(BaseHTTPRequestHandler):
 
                         if inv:
                             inv_no = inv.get('invoice_no')
-                            if not inv_no:
+                            inv_fy = infer_fy_from_date(inv.get('invoice_date', ''))
+                            ok_lock, lock_err, lock_sync = _verify_and_lock_customer_pdf(ctx, inv, user, self._get_client_ip())
+                            if not ok_lock:
+                                res = {'success': False, 'is_customer_locked': True, 'error': lock_err}
+                            elif inv_fy and inv_fy != ctx['fy']:
+                                res = {
+                                    'success': False,
+                                    'error': f"Financial Year Mismatch: Invoice #{inv_no} is dated {inv.get('invoice_date')} ({fy_display_label(inv_fy)}), whereas your workspace is viewing {ctx['fy_label']}. Please open or switch to {fy_display_label(inv_fy)} at the top first."
+                                }
+                            elif not inv_no:
                                 res = {'success': False, 'error': 'Could not extract a valid invoice number from the uploaded PDF.'}
                             elif inv_no in t_engine.invoices:
                                 existing = t_engine.invoices[inv_no]
@@ -5601,7 +6374,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                                 }
                             else:
                                 t_engine.add_invoice(inv)
-                                generate_reconciliation_workbook(t_engine, ctx['excel_path'], firm_meta=ctx['meta'])
+                                fy_meta = dict(ctx['meta'])
+                                fy_meta['fy_label'] = ctx['fy_label']
+                                generate_reconciliation_workbook(t_engine, ctx['excel_path'], firm_meta=fy_meta)
                                 shutil.copyfile(dest_path, os.path.join(t_pdf_dir, f"{inv_no}.pdf"))
                                 up_date = datetime.now().strftime('%Y-%m-%d')
                                 inv_changes = [
@@ -5623,10 +6398,11 @@ class RequestHandler(BaseHTTPRequestHandler):
                                     })
                                 _, synced, sync_info = _record_and_sync(
                                     user, 'UPLOAD_BILL', 'uploads', f"Invoice #{inv_no} ({inv.get('month_key', '')})",
-                                    f"Uploaded Invoice #{inv_no} (Invoice Date: {inv.get('invoice_date')}, Uploaded On: {up_date}, Amount: ₹{inv.get('total_amount', 0):,.2f}).",
+                                    f"Uploaded Invoice #{inv_no} ({ctx['fy_label']}, Invoice Date: {inv.get('invoice_date')}, Uploaded On: {up_date}, Amount: ₹{inv.get('total_amount', 0):,.2f}).",
                                     changes=inv_changes,
-                                    sync_paths=['recon_state.json', f"pdf_store/{inv_no}.pdf"],
+                                    sync_paths=[ctx['state_rel'], f"pdf_store/{inv_no}.pdf"],
                                     ctx=ctx,
+                                    root_sync_paths=lock_sync,
                                     client_ip=self._get_client_ip(),
                                 )
                                 inv_in_ledger = any(
@@ -5644,7 +6420,10 @@ class RequestHandler(BaseHTTPRequestHandler):
 
                         if cn:
                             cn_no = cn.get('cn_no')
-                            if not cn_no:
+                            ok_lock, lock_err, lock_sync = _verify_and_lock_customer_pdf(ctx, cn, user, self._get_client_ip())
+                            if not ok_lock:
+                                res = {'success': False, 'is_customer_locked': True, 'error': lock_err}
+                            elif not cn_no:
                                 res = {'success': False, 'error': 'Could not extract a valid credit note number from the uploaded PDF.'}
                             elif cn_no in t_engine.credit_notes:
                                 existing = t_engine.credit_notes[cn_no]
@@ -5655,7 +6434,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                                 }
                             else:
                                 t_engine.add_credit_note(cn)
-                                generate_reconciliation_workbook(t_engine, ctx['excel_path'], firm_meta=ctx['meta'])
+                                fy_meta = dict(ctx['meta'])
+                                fy_meta['fy_label'] = ctx['fy_label']
+                                generate_reconciliation_workbook(t_engine, ctx['excel_path'], firm_meta=fy_meta)
                                 shutil.copyfile(dest_path, os.path.join(t_pdf_dir, f"{cn_no}.pdf"))
                                 up_date = datetime.now().strftime('%Y-%m-%d')
                                 cn_changes = [
@@ -5667,10 +6448,11 @@ class RequestHandler(BaseHTTPRequestHandler):
                                 ]
                                 _, synced, sync_info = _record_and_sync(
                                     user, 'UPLOAD_CN', 'uploads', f"CN #{cn_no} ({cn.get('cn_type', '')})",
-                                    f"Uploaded Credit Note #{cn_no} (CN Date: {cn.get('cn_date')}, Uploaded On: {up_date}, Amount: ₹{cn.get('total_amount', 0):,.2f}).",
+                                    f"Uploaded Credit Note #{cn_no} ({ctx['fy_label']}, CN Date: {cn.get('cn_date')}, Uploaded On: {up_date}, Amount: ₹{cn.get('total_amount', 0):,.2f}).",
                                     changes=cn_changes,
-                                    sync_paths=['recon_state.json', f"pdf_store/{cn_no}.pdf"],
+                                    sync_paths=[ctx['state_rel'], f"pdf_store/{cn_no}.pdf"],
                                     ctx=ctx,
+                                    root_sync_paths=lock_sync,
                                     client_ip=self._get_client_ip(),
                                 )
                                 cn_in_ledger = any(
@@ -5689,8 +6471,11 @@ class RequestHandler(BaseHTTPRequestHandler):
                         if ledger_data:
                             existing_entries = t_engine.ledger.get('entries', []) if t_engine.ledger else []
                             new_entries = ledger_data.get('entries', [])
+                            ok_lock, lock_err, lock_sync = _verify_and_lock_customer_pdf(ctx, ledger_data, user, self._get_client_ip())
 
-                            if not new_entries:
+                            if not ok_lock:
+                                res = {'success': False, 'is_customer_locked': True, 'error': lock_err}
+                            elif not new_entries:
                                 res = {'success': False, 'error': 'Could not extract valid ledger transactions from the uploaded PDF.'}
                             elif existing_entries and existing_entries == new_entries:
                                 last_dt = existing_entries[-1].get('date', '')
@@ -5710,18 +6495,14 @@ class RequestHandler(BaseHTTPRequestHandler):
                                 prev_cnt = len(existing_entries)
                                 prev_cb = t_engine.ledger.get('closing_balance', 0.0) if t_engine.ledger else 0.0
                                 diff_count = max(0, len(new_entries) - prev_cnt)
-                                root_sync = []
-                                parsed_cno = (ledger_data.get('customer_no') or '').strip()
-                                if parsed_cno and not ctx['meta'].get('customer_no'):
-                                    upd_f, _ = tenant_manager.update_firm(ctx['firm_id'], customer_no=parsed_cno)
-                                    if upd_f:
-                                        ctx['meta'] = upd_f
-                                        root_sync.append('firms.json')
 
                                 t_engine.set_ledger(ledger_data)
-                                generate_reconciliation_workbook(t_engine, ctx['excel_path'], firm_meta=ctx['meta'])
-                                shutil.copyfile(dest_path, os.path.join(t_pdf_dir, "GGL_LEDGER_26_27.pdf"))
-                                history_name = f"GGL_LEDGER_26_27_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+                                fy_meta = dict(ctx['meta'])
+                                fy_meta['fy_label'] = ctx['fy_label']
+                                generate_reconciliation_workbook(t_engine, ctx['excel_path'], firm_meta=fy_meta)
+                                l_pdf_name = ctx['ledger_pdf_name']
+                                shutil.copyfile(dest_path, os.path.join(t_pdf_dir, l_pdf_name))
+                                history_name = f"{l_pdf_name[:-4]}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
                                 shutil.copyfile(dest_path, os.path.join(t_pdf_dir, history_name))
 
                                 cb = ledger_data.get('closing_balance', 0.0)
@@ -5748,12 +6529,12 @@ class RequestHandler(BaseHTTPRequestHandler):
                                     {'field': 'closing_balance', 'label': 'Closing Balance', 'old_value': prev_cb_str, 'new_value': cb_str},
                                 ]
                                 _, synced, sync_info = _record_and_sync(
-                                    user, 'UPLOAD_LEDGER', 'uploads', 'GGL Official Statement (FY 26-27)',
+                                    user, 'UPLOAD_LEDGER', 'uploads', f"GGL Official Statement ({ctx['fy_label']})",
                                     msg,
                                     changes=led_changes,
-                                    sync_paths=['recon_state.json', 'pdf_store/GGL_LEDGER_26_27.pdf', f"pdf_store/{history_name}"],
+                                    sync_paths=[ctx['state_rel'], f"pdf_store/{l_pdf_name}", f"pdf_store/{history_name}"],
                                     ctx=ctx,
-                                    root_sync_paths=root_sync,
+                                    root_sync_paths=lock_sync,
                                     client_ip=self._get_client_ip(),
                                 )
                                 res = {'success': True, 'detected_type': 'ledger', 'ledger': ledger_data, 'message': msg, 'cloud_synced': synced}

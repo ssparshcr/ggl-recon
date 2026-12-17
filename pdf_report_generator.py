@@ -33,9 +33,12 @@ def generate_monthly_claim_pdf(engine, output_path, firm_meta=None):
     firm_id = (fmeta.get('firm_id') or getattr(engine, 'firm_id', 'mehta_impex') or 'mehta_impex').strip().lower()
     firm_name = (fmeta.get('firm_name') or 'Mehta Impex').strip()
     firm_tagline = (fmeta.get('tagline') or 'Commercial Flat Glass & Mirror Partner').strip()
-    fy_label = (fmeta.get('fy_label') or 'FY 2026–27').strip()
+    eng_fy = getattr(engine, 'fy', '2026-27') or '2026-27'
+    fy_parts = eng_fy.split('-')
+    default_fy_label = f"FY {fy_parts[0]}–{fy_parts[1]}" if len(fy_parts) == 2 else 'FY 2026–27'
+    fy_label = (fmeta.get('fy_label') or default_fy_label).strip() if eng_fy == '2026-27' else default_fy_label
     supplier_name = (fmeta.get('supplier_name') or 'Gujarat Guardian Limited (GGL)').strip()
-    is_primary = (firm_id == 'mehta_impex')
+    is_primary = (firm_id == 'mehta_impex' and eng_fy == '2026-27')
 
     doc = SimpleDocTemplate(
         output_path,

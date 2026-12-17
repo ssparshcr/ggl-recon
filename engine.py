@@ -6,11 +6,12 @@ import threading
 from datetime import datetime
 
 class ReconEngine:
-    def __init__(self, data_file=None, firm_id='mehta_impex'):
+    def __init__(self, data_file=None, firm_id='mehta_impex', fy='2026-27'):
         base_dir = os.path.dirname(os.path.abspath(__file__))
         default_data_file = os.path.join(base_dir, 'data', 'recon_state.json')
         self.data_file = data_file or os.environ.get('DATA_FILE', default_data_file)
         self.firm_id = (firm_id or 'mehta_impex').strip().lower()
+        self.fy = (fy or '2026-27').strip()
         self.lock = threading.RLock()
         self.invoices = {}       # inv_no -> invoice dict
         self.credit_notes = {}   # cn_no -> cn dict
@@ -86,45 +87,35 @@ class ReconEngine:
                 parts = desc.split('|', 1)
                 search_texts = [parts[1], parts[0]] if len(parts) > 1 else [desc]
                 
+                from pdf_parser import _extract_quarter_or_month_from_text
+                try:
+                    fy_start_yr = int((self.fy or '2026-27').split('-')[0])
+                except Exception:
+                    fy_start_yr = 2026
+                cn_dt = cn.get('cn_date', '')
+                fb_yr = fy_start_yr
+                if cn_dt and len(cn_dt) >= 7:
+                    try:
+                        cy, cm = int(cn_dt[:4]), int(cn_dt[5:7])
+                        fb_yr = cy if cm >= 4 else cy - 1
+                    except Exception:
+                        pass
+
                 if cntype == 'TONNAGE':
                     for t in search_texts:
-                        if 'JAN-MAR27' in t or 'JANTOMAR27' in t or 'Q4' in t:
-                            cn['target_month'] = '2026-Q4'; break
-                        elif 'JAN-MAR' in t:
-                            cn['target_month'] = 'FY25-26-Q4'; break
-                        elif 'APR-JUN' in t or 'APRTOJUN' in t or 'Q1' in t:
-                            cn['target_month'] = '2026-Q1'; break
-                        elif 'JULTOSEP' in t or 'JUL-SEP' in t or 'JUL TO SEP' in t or 'Q2' in t:
-                            cn['target_month'] = '2026-Q2'; break
-                        elif 'OCT-DEC' in t or 'OCTTODEC' in t or 'OCT TO DEC' in t or 'Q3' in t:
-                            cn['target_month'] = '2026-Q3'; break
+                        ep_hit = _extract_quarter_or_month_from_text(t, fallback_year=fb_yr)
+                        if ep_hit:
+                            cn['target_month'] = ep_hit
+                            cn['earned_period'] = ep_hit
+                            break
                 else:
                     found_month = False
                     for t in search_texts:
-                        if any(k in t for k in ['MAR27', 'MAR 27', 'MAR-2027', 'MARCH 27']):
-                            cn['target_month'] = '2027-03'; found_month = True; break
-                        elif any(k in t for k in ['FEB27', 'FEB 27', 'FEB-2027', 'FEBRUARY 27']):
-                            cn['target_month'] = '2027-02'; found_month = True; break
-                        elif any(k in t for k in ['JAN27', 'JAN 27', 'JAN-2027', 'JANUARY 27']):
-                            cn['target_month'] = '2027-01'; found_month = True; break
-                        elif any(k in t for k in ['DEC26', 'DEC 26', 'DEC-2026', 'DECEMBER 26']):
-                            cn['target_month'] = '2026-12'; found_month = True; break
-                        elif any(k in t for k in ['NOV26', 'NOV 26', 'NOV-2026', 'NOVEMBER 26']):
-                            cn['target_month'] = '2026-11'; found_month = True; break
-                        elif any(k in t for k in ['OCT26', 'OCT 26', 'OCT-2026', 'OCTOBER 26']):
-                            cn['target_month'] = '2026-10'; found_month = True; break
-                        elif any(k in t for k in ['SEP26', 'SEP 26', 'SEP-2026', 'ARD SEP26']):
-                            cn['target_month'] = '2026-09'; found_month = True; break
-                        elif any(k in t for k in ['AUG26', 'AUG 26', 'AUG-2026']):
-                            cn['target_month'] = '2026-08'; found_month = True; break
-                        elif any(k in t for k in ['JUL26', 'JUL -2026', 'JULY 26', 'JUL-2026', 'ARD JUL26', 'MONTHLY JUL']):
-                            cn['target_month'] = '2026-07'; found_month = True; break
-                        elif any(k in t for k in ['JUN26', 'JUN 26', 'JUNE 26', 'JUN-2026', 'JUN 2', 'JUN2']):
-                            cn['target_month'] = '2026-06'; found_month = True; break
-                        elif any(k in t for k in ['MAY26', 'MAY 26', 'MAY-2026']):
-                            cn['target_month'] = '2026-05'; found_month = True; break
-                        elif any(k in t for k in ['APR26', 'APR 26', 'APR-2026', 'APRIL 26']):
-                            cn['target_month'] = '2026-04'; found_month = True; break
+                        ep_hit = _extract_quarter_or_month_from_text(t, fallback_year=fb_yr)
+                        if ep_hit and re.match(r'^\d{4}-\d{2}$', ep_hit):
+                            cn['target_month'] = ep_hit
+                            found_month = True
+                            break
                     if not found_month:
                         if cn.get('earned_period') and re.match(r'^\d{4}-\d{2}$', cn.get('earned_period')):
                             cn['target_month'] = cn['earned_period']
@@ -144,6 +135,7 @@ class ReconEngine:
                 except Exception:
                     pass
             payload = {
+                'fy': self.fy,
                 'invoices': self.invoices,
                 'credit_notes': self.credit_notes,
                 'ledger': self.ledger,
@@ -799,21 +791,32 @@ class ReconEngine:
                 dt = cn.get('cn_date', '')
                 clean_desc = cn.get('desc', '')
                 
-                # Format scope and category
-                if 'JAN-MAR' in desc or ep == 'FY25-26-Q4':
+                # Format scope and category dynamically by FY
+                fy_parts = (self.fy or '2026-27').split('-')
+                fy_disp = f"FY {fy_parts[0]}–{fy_parts[1]}" if len(fy_parts) == 2 else 'FY 2026–27'
+                fy_short = f"FY{fy_parts[0][2:]}-{fy_parts[1]}" if len(fy_parts) == 2 else 'FY26-27'
+                q_yr = fy_parts[0] if len(fy_parts) == 2 else '2026'
+
+                if ep == 'FY25-26-Q4' or ('JAN-MAR' in desc and self.fy == '2026-27' and '27' not in desc and '2027' not in desc):
                     scope = 'FY 2025–26 Q4 (Jan–Mar)'
                     category = 'Q4 Mirror Tonnage'
-                elif 'APR-JUN' in desc or ep == '2026-Q1':
-                    scope = 'FY 2026–27 Q1 (Apr–Jun)'
+                elif 'APR-JUN' in desc or ep.endswith('-Q1') or ep == f"{q_yr}-Q1":
+                    scope = f"{fy_disp} Q1 (Apr–Jun)"
                     category = 'Q1 Float Clear Tonnage' if ('FCL' in desc or 'FLOAT' in desc) else 'Q1 Mirror Tonnage'
-                elif 'JULTOSEP' in desc or 'JUL-SEP' in desc or ep == '2026-Q2':
-                    scope = 'FY 2026–27 Q2 (Jul–Sep)'
+                elif 'JULTOSEP' in desc or 'JUL-SEP' in desc or ep.endswith('-Q2') or ep == f"{q_yr}-Q2":
+                    scope = f"{fy_disp} Q2 (Jul–Sep)"
                     category = 'Q2 Float Clear Tonnage' if ('FCL' in desc or 'FLOAT' in desc) else 'Q2 Mirror Tonnage'
+                elif 'OCT-DEC' in desc or 'OCTTODEC' in desc or ep.endswith('-Q3'):
+                    scope = f"{fy_disp} Q3 (Oct–Dec)"
+                    category = 'Q3 Float Clear Tonnage' if ('FCL' in desc or 'FLOAT' in desc) else 'Q3 Mirror Tonnage'
+                elif 'JAN-MAR' in desc or ep.endswith('-Q4'):
+                    scope = f"{fy_disp} Q4 (Jan–Mar)"
+                    category = 'Q4 Float Clear Tonnage' if ('FCL' in desc or 'FLOAT' in desc) else 'Q4 Mirror Tonnage'
                 elif 'ANNUAL' in desc or 'YEAR' in desc:
-                    scope = 'FY 2026–27 Annual'
+                    scope = f"{fy_disp} Annual"
                     category = 'Annual Volume Incentive'
                 else:
-                    scope = f'FY 2026–27 ({ep})'
+                    scope = f"{fy_disp} ({ep})"
                     category = 'Quarterly Booster'
 
                 is_annual = 'ANNUAL' in desc or 'YEAR' in desc
@@ -830,7 +833,7 @@ class ReconEngine:
                     'ton': category,
                     'rate': 'Quarterly Booster' if not is_annual else 'Annual Incentive',
                     'amt': amt,
-                    'st': 'SETTLED (FY26-27)'
+                    'st': f"SETTLED ({fy_short})"
                 })
 
         return {
@@ -841,7 +844,7 @@ class ReconEngine:
         }
 
     def get_cd_tracker_data(self):
-        if self.firm_id == 'mehta_impex':
+        if self.firm_id == 'mehta_impex' and self.fy == '2026-27':
             payment_map = {
                 '2026200000536': {'date': '29-04-2026', 'amt': 350000.0, 'ref': 'INFT/044225448251', 'cn': '2026600001590', 'rcvd': 11588.78, 'note': ''},
                 '2026200001303': {'date': '22-05-2026', 'amt': 1040000.0, 'ref': 'NFT/044504998061 (7.9L + 2.5L)', 'cn': '2026600002137', 'rcvd': 29758.42, 'note': ''},
@@ -984,8 +987,8 @@ class ReconEngine:
         errors = []
         checks = []
 
-        # 1-3. Primary Firm (Mehta Impex) Explicit Historical Attribution Checks
-        if self.firm_id == 'mehta_impex':
+        # 1-3. Primary Firm (Mehta Impex FY 26-27) Explicit Historical Attribution Checks
+        if self.firm_id == 'mehta_impex' and self.fy == '2026-27':
             fe_3242 = self.credit_notes.get('2026600003242')
             fe_3242_pass = bool(fe_3242 and fe_3242.get('ref_invoice') == '2026200001303' and fe_3242.get('target_month') == '2026-05')
             if not fe_3242_pass and fe_3242:
