@@ -2352,9 +2352,15 @@ HTML_CONTENT = """<!DOCTYPE html>
           </table>
         </div>
       </div>
+      <div id="modalConfirmAssumedWrap" style="display:none; margin:0 24px 12px 24px; padding:10px 14px; border-radius:10px; background:var(--warning-bg); border:1px solid var(--warning-border); font-size:12px; color:var(--text);">
+        <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-weight:700;">
+          <input type="checkbox" id="modalConfirmAssumedChk">
+          <span>Confirm unchanged assumed rates as my actual discussed rates (leave unchecked to keep <strong>Assumed Rate</strong> label until you edit later)</span>
+        </label>
+      </div>
       <div id="modalSaveStatus" style="display:none; margin:0 24px 12px 24px; padding:10px 14px; border-radius:10px; font-size:12.5px; font-weight:700;"></div>
       <div class="modal-footer">
-        <button type="button" id="cancelRatesBtn" class="btn" style="background:var(--surface); color:var(--text);" onclick="closeModal()">← Back / Cancel</button>
+        <button type="button" id="cancelRatesBtn" class="btn" style="background:var(--surface); color:var(--text);" onclick="closeModal()">← Back / Close</button>
         <button type="button" id="saveRatesBtn" class="btn btn-download" onclick="saveAgreedRates()">💾 Save Rates & Update Ledger</button>
       </div>
     </div>
@@ -3478,7 +3484,7 @@ HTML_CONTENT = """<!DOCTYPE html>
       
       document.getElementById('modalTitle').textContent = `✏️ Enter Discussed Rates & Surcharges for Invoice #${inv.invoice_no} (${inv.invoice_date})`;
       const assumedBanner = inv.rates_assumed
-        ? `<div style="margin-top:8px; padding:7px 10px; border-radius:6px; background:var(--warning-bg); border:1px solid var(--warning-border); color:var(--warning); font-size:11.5px; font-weight:700;">💡 Pre-filled with your most recent discussed rates (Assumed). Keep as-is or edit and click Save to confirm.</div>`
+        ? `<div style="margin-top:8px; padding:7px 10px; border-radius:6px; background:var(--warning-bg); border:1px solid var(--warning-border); color:var(--warning); font-size:11.5px; font-weight:700;">💡 Pre-filled with your most recent discussed rates (Assumed). Edit any item to enter the actual discussed rate — clicking Save without changing a rate keeps its <strong>Assumed Rate</strong> label.</div>`
         : '';
       document.getElementById('modalInvSummary').innerHTML = `
         <strong>Total Bill Amount:</strong> ${fmt(inv.total_amount)} &nbsp;|&nbsp; 
@@ -3581,6 +3587,10 @@ HTML_CONTENT = """<!DOCTYPE html>
         </tr>`;
       });
       document.getElementById('modalItemsTbody').innerHTML = tbody;
+      const confirmWrap = document.getElementById('modalConfirmAssumedWrap');
+      const confirmChk = document.getElementById('modalConfirmAssumedChk');
+      if (confirmChk) confirmChk.checked = false;
+      if (confirmWrap) confirmWrap.style.display = inv.rates_assumed ? 'block' : 'none';
       const saveStatusEl = document.getElementById('modalSaveStatus');
       if (saveStatusEl) { saveStatusEl.style.display = 'none'; saveStatusEl.textContent = ''; }
       const saveBtn = document.getElementById('saveRatesBtn');
@@ -3680,6 +3690,8 @@ HTML_CONTENT = """<!DOCTYPE html>
       }
       showModalStatus(true, '⏳ Saving rates, recalculating ledger, and updating audit log...');
 
+      const confirmChk = document.getElementById('modalConfirmAssumedChk');
+      const confirm_unchanged = Boolean(confirmChk && confirmChk.checked);
       try {
         const res = await fetch('/api/save-rates', {
           method: 'POST',
@@ -3690,7 +3702,8 @@ HTML_CONTENT = """<!DOCTYPE html>
             agreed_fe_rate,
             agreed_fe,
             agreed_pms_rate,
-            agreed_pms
+            agreed_pms,
+            confirm_unchanged
           })
         });
         if (res.status === 401) { window.location.href = '/login'; return; }
@@ -4761,6 +4774,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             agreed_fe = req.get('agreed_fe')
             agreed_pms_rate = req.get('agreed_pms_rate')
             agreed_pms = req.get('agreed_pms')
+            confirm_unchanged = bool(req.get('confirm_unchanged', False))
 
             with _mutation_lock:
                 engine.load()
@@ -4778,7 +4792,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                         agreed_fe_rate=agreed_fe_rate,
                         agreed_fe=agreed_fe,
                         agreed_pms_rate=agreed_pms_rate,
-                        agreed_pms=agreed_pms
+                        agreed_pms=agreed_pms,
+                        confirm_unchanged=confirm_unchanged
                     )
                     generate_reconciliation_workbook(engine, EXCEL_PATH)
                     new_inv = engine.invoices[inv_no]

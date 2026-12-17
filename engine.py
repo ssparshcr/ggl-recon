@@ -374,13 +374,19 @@ class ReconEngine:
                 updated_invs.append(inv_no)
         return updated_invs
 
-    def set_agreed_rate(self, inv_no, item_sr, rate):
+    def set_agreed_rate(self, inv_no, item_sr, rate, confirm_unchanged=False):
         if inv_no in self.invoices:
             for it in self.invoices[inv_no]['items']:
                 if it['sr'] == item_sr:
                     if rate is not None:
-                        it['agreed_rate'] = float(rate)
-                        it['rate_source'] = 'confirmed'
+                        new_val = float(rate)
+                        old_val = it.get('agreed_rate')
+                        was_assumed = (it.get('rate_source') == 'assumed')
+                        it['agreed_rate'] = new_val
+                        if was_assumed and old_val is not None and abs(new_val - float(old_val)) <= 1e-6 and not confirm_unchanged:
+                            it['rate_source'] = 'assumed'
+                        else:
+                            it['rate_source'] = 'confirmed'
                     else:
                         it['agreed_rate'] = None
                         it.pop('rate_source', None)
@@ -388,7 +394,7 @@ class ReconEngine:
             self.calculate_invoice(inv_no)
             self.save()
 
-    def set_agreed_rates_and_surcharges(self, inv_no, rates=None, agreed_fe_rate=None, agreed_fe=None, agreed_pms_rate=None, agreed_pms=None, update_surcharges=True):
+    def set_agreed_rates_and_surcharges(self, inv_no, rates=None, agreed_fe_rate=None, agreed_fe=None, agreed_pms_rate=None, agreed_pms=None, update_surcharges=True, confirm_unchanged=False):
         if inv_no in self.invoices:
             inv = self.invoices[inv_no]
             total_sqmm = inv.get('total_sqmm', 0.0)
@@ -399,8 +405,14 @@ class ReconEngine:
                         val = rates[sr]
                         try:
                             if val is not None and str(val).strip() != '':
-                                it['agreed_rate'] = float(val)
-                                it['rate_source'] = 'confirmed'
+                                new_val = float(val)
+                                old_val = it.get('agreed_rate')
+                                was_assumed = (it.get('rate_source') == 'assumed')
+                                it['agreed_rate'] = new_val
+                                if was_assumed and old_val is not None and abs(new_val - float(old_val)) <= 1e-6 and not confirm_unchanged:
+                                    it['rate_source'] = 'assumed'
+                                else:
+                                    it['rate_source'] = 'confirmed'
                             else:
                                 it['agreed_rate'] = None
                                 it.pop('rate_source', None)
